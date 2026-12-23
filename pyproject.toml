@@ -1,0 +1,15 @@
+[project]
+name = "superfluid"
+version = "0.4.0"
+description = "Local WebRTC screen-to-action latency experiment"
+readme = "README.md"
+authors = [
+    { name = "Aditya Bavadekar", email = "bvkraditya@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "pillow>=13.0.0",
+    "websockets>=17.4",
+]

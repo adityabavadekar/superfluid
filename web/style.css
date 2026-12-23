@@ -1,0 +1,954 @@
+/* Material Design 3 dark tonal theme — borderless, filled chips, single viewport. */
+:root {
+  color-scheme: dark;
+  /* M3 Neutral Surface Roles */
+  --bg: #111318;
+  --surface: #1d2024;
+  --surface-high: #282a2f;
+  --surface-highest: #33353a;
+  --surface-low: #17191e;
+  --text: #e2e2e9;
+  --muted: #a0a6b3;
+  /* M3 Tonal Accent Roles */
+  --primary: #a8c7fa;
+  --on-primary: #062e6f;
+  --primary-container: #0842a0;
+  --secondary-container: #334054;
+  --on-secondary-container: #d3e3fd;
+  --ok: #6dd58c;
+  --ok-container: #123820;
+  --ok-text: #c4eed0;
+  --warn: #f6c963;
+  --warn-container: #3d2e06;
+  --warn-text: #fde6a6;
+  --err: #f2b8b5;
+  --err-container: #5c1916;
+  --err-text: #f9dedc;
+  --violet-container: #3b2d5a;
+  --violet-text: #e8def8;
+  --gap: clamp(6px, 0.85vh, 10px);
+  --pad: clamp(8px, 0.9vw, 14px);
+  --r-lg: 18px;
+  --r-md: 14px;
+  --r-pill: 999px;
+}
+
+* {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 12.5px/1.35 "Roboto", system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+body {
+  height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.push {
+  margin-left: auto;
+}
+
+.mono {
+  font-family: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+h2,
+p {
+  margin: 0;
+}
+
+/* Compact M3 Top App Bar */
+header {
+  flex: none;
+  background: var(--bg);
+}
+
+.topbar {
+  padding: 5px var(--pad);
+  max-width: 1760px;
+  margin: 0 auto;
+  min-height: 36px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--primary);
+}
+
+.brand strong {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.chip {
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  background: var(--surface-high);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.header-right {
+  gap: 6px;
+}
+
+#clock {
+  color: var(--muted);
+  font: 11px "Roboto Mono", ui-monospace, monospace;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-high);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.pill:before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.pill.live {
+  color: var(--ok-text);
+  background: var(--ok-container);
+}
+
+.pill.live:before {
+  background: var(--ok);
+}
+
+.pill.idle {
+  color: var(--on-secondary-container);
+  background: var(--secondary-container);
+}
+
+.pill.idle:before {
+  background: var(--primary);
+}
+
+.pill.down {
+  color: var(--err-text);
+  background: var(--err-container);
+}
+
+.pill.down:before {
+  background: var(--err);
+}
+
+/* M3 Filled Controls */
+button,
+select,
+input {
+  border: none;
+  outline: none;
+  font: 500 12px "Roboto", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--surface-high);
+  border-radius: var(--r-pill);
+  padding: 4px 10px;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+button,
+select {
+  cursor: pointer;
+}
+
+button:hover,
+select:hover {
+  background: var(--surface-highest);
+}
+
+input:focus,
+button:focus-visible,
+select:focus-visible {
+  box-shadow: 0 0 0 2px rgba(168, 199, 250, 0.45);
+}
+
+/* Single-viewport layout */
+main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  padding: 2px var(--pad) var(--gap);
+  max-width: 1760px;
+  width: 100%;
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.panel {
+  background: var(--surface);
+  border-radius: var(--r-lg);
+  padding: clamp(8px, 0.9vw, 12px);
+}
+
+.panel-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.panel-head h2 {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.01em;
+}
+
+.meta {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+/* Top 4 metrics — clean M3 tonal cards */
+#metrics {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gap);
+}
+
+.metric {
+  position: relative;
+  overflow: hidden;
+  padding: 8px 12px;
+}
+
+.metric.tone-info { --accent: var(--primary); }
+.metric.tone-warn { --accent: var(--warn); }
+.metric.tone-good { --accent: var(--ok); }
+.metric.tone-bad  { --accent: var(--err); }
+
+.metric h2 {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.metric-val {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.metric b {
+  font-size: clamp(18px, 2vw, 26px);
+  line-height: 1.05;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--accent, var(--text));
+}
+
+.metric small {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.metric p {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-top: 1px;
+}
+
+.metric canvas {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  width: 36%;
+  height: 46%;
+  pointer-events: none;
+}
+
+/* Top 5 Run max strip — no title, filled pills only */
+#run-max {
+  flex: none;
+}
+
+#max-items {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.max-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  font: 11px "Roboto Mono", ui-monospace, monospace;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.max-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.max-pill b {
+  color: var(--text);
+  font-weight: 600;
+  flex: none;
+}
+
+.max-pill.warn {
+  background: var(--warn-container);
+  color: var(--warn-text);
+}
+.max-pill.warn b { color: var(--warn); }
+
+.max-pill.bad {
+  background: var(--err-container);
+  color: var(--err-text);
+}
+.max-pill.bad b { color: var(--err); }
+
+/* Main 2-column workspace */
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  gap: var(--gap);
+  overflow: hidden;
+}
+
+.col-main {
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: var(--gap);
+}
+
+/* Model view + Stage breakdown in 1 row */
+.row-top {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: var(--gap);
+}
+
+.preview-card {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.preview-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: var(--surface-low);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.preview-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.preview-overlay {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: var(--r-pill);
+  background: var(--warn-container);
+  color: var(--warn-text);
+  font: 600 11px "Roboto", system-ui;
+}
+
+.preview-overlay[hidden] {
+  display: none;
+}
+
+.spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid rgba(253, 230, 166, 0.3);
+  border-top-color: var(--warn);
+  animation: spin 0.75s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.preview-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+/* Stage breakdown */
+.stages-card {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#stack {
+  flex: none;
+  display: flex;
+  gap: 2px;
+  height: 8px;
+  overflow: hidden;
+  border-radius: var(--r-pill);
+  background: var(--surface-high);
+  margin-bottom: 8px;
+}
+
+#parts {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  align-content: space-evenly;
+  gap: 3px;
+}
+
+#parts div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+#parts i {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  flex: none;
+}
+
+#parts b {
+  margin-left: auto;
+  font: 600 11px "Roboto Mono", ui-monospace, monospace;
+  color: var(--text);
+}
+
+/* Latency chart */
+.chart-card {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.legend {
+  display: flex;
+  gap: 10px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.lg-line:before,
+.lg-med:before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 2px;
+  margin-right: 4px;
+  vertical-align: middle;
+  border-radius: 2px;
+}
+
+.lg-line:before { background: var(--primary); }
+.lg-med:before { background: var(--warn); }
+
+.plot {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+#chart {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+#tip {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  background: var(--surface-highest);
+  font: 10.5px "Roboto Mono", ui-monospace, monospace;
+  color: var(--text);
+  pointer-events: none;
+}
+
+/* M3 Right column: compact Agent card + live System State card */
+.col-side {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  overflow: hidden;
+}
+
+.agent-card {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow: hidden;
+}
+
+.state-card {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sys-headline {
+  padding: 7px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-high);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sys-headline.ok {
+  background: var(--ok-container);
+  color: var(--ok-text);
+}
+
+.sys-headline.warn {
+  background: var(--warn-container);
+  color: var(--warn-text);
+}
+
+.sys-headline.info {
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+
+.sys-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sys-tile {
+  padding: 7px 10px;
+  border-radius: var(--r-md);
+  background: var(--surface-high);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sys-tile.ok {
+  background: var(--ok-container);
+}
+.sys-tile.ok .sys-v {
+  color: var(--ok-text);
+}
+
+.sys-tile.warn {
+  background: var(--warn-container);
+}
+.sys-tile.warn .sys-v {
+  color: var(--warn-text);
+}
+
+.sys-tile.info {
+  background: var(--secondary-container);
+}
+.sys-tile.info .sys-v {
+  color: var(--on-secondary-container);
+}
+
+.sys-tile.err {
+  background: var(--err-container);
+}
+.sys-tile.err .sys-v {
+  color: var(--err-text);
+}
+
+.sys-k {
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.sys-v {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sys-sub {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.state-pill {
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  font: 700 10px/1.2 "Roboto Mono", ui-monospace, monospace;
+  letter-spacing: 0.05em;
+  background: var(--surface-high);
+  color: var(--muted);
+}
+
+.state-pill.ready {
+  color: var(--ok-text);
+  background: var(--ok-container);
+}
+
+.state-pill.thinking {
+  color: var(--warn-text);
+  background: var(--warn-container);
+}
+
+.state-pill.error {
+  color: var(--err-text);
+  background: var(--err-container);
+}
+
+#intent-bar {
+  flex: none;
+  display: flex;
+  gap: 6px;
+}
+
+#intent-input {
+  flex: 1;
+  padding: 8px 14px;
+  border-radius: var(--r-pill);
+  background: var(--surface-low);
+  font-size: 12.5px;
+}
+
+#intent-send {
+  padding: 8px 16px;
+  border-radius: var(--r-pill);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+
+#intent-send:hover {
+  background: #c2d7fb;
+}
+
+.mic-btn {
+  padding: 8px 13px;
+  border-radius: var(--r-pill);
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mic-btn:hover {
+  background: #405069;
+}
+
+.mic-btn.rec {
+  background: var(--err-container);
+  color: var(--err-text);
+}
+
+.mic-btn.busy {
+  background: var(--warn-container);
+  color: var(--warn-text);
+}
+
+.live-btn.on {
+  background: var(--ok-container);
+  color: var(--ok-text);
+}
+
+.live-btn.hearing {
+  background: var(--err-container);
+  color: var(--err-text);
+}
+
+.feed-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+#agent-feed {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.feed-empty {
+  padding: 8px 10px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+  background: var(--surface-high);
+  border-radius: var(--r-md);
+}
+
+.cmd-item {
+  flex: none;
+  padding: 7px 10px;
+  border-radius: var(--r-md);
+  background: var(--surface-high);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cmd-item.running {
+  background: var(--warn-container);
+}
+
+.cmd-item.warn {
+  background: var(--err-container);
+}
+
+.cmd-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cmd-prompt {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-badge {
+  margin-left: auto;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font: 700 9.5px/1.25 "Roboto Mono", ui-monospace, monospace;
+  text-transform: uppercase;
+  background: var(--surface-highest);
+  color: var(--muted);
+}
+
+.cmd-badge.ok { color: var(--ok-text); background: var(--ok-container); }
+.cmd-badge.run { color: var(--warn-text); background: var(--warn-container); }
+.cmd-badge.err { color: var(--err-text); background: var(--err-container); }
+.cmd-badge.inst { color: var(--violet-text); background: var(--violet-container); }
+
+.cmd-detail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  font: 10.5px "Roboto Mono", ui-monospace, monospace;
+  color: var(--muted);
+}
+
+.cmd-raw {
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: var(--surface-low);
+  font: 10.5px "Roboto Mono", ui-monospace, monospace;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Tablet / mobile: compact single scroll flow, keeping Model view + Stages in 1 row */
+@media (max-width: 1020px) {
+  body {
+    height: auto;
+    min-height: 100dvh;
+    overflow-y: auto;
+  }
+  main {
+    overflow: visible;
+  }
+  .workspace {
+    grid-template-columns: 1fr;
+    overflow: visible;
+  }
+  .col-side {
+    order: -1;
+    overflow: visible;
+  }
+  .col-main {
+    grid-template-rows: auto auto;
+  }
+  .preview-stage {
+    aspect-ratio: 16 / 9;
+    max-height: 30vh;
+  }
+  .chart-card {
+    min-height: 170px;
+  }
+}
+
+@media (max-width: 680px) {
+  :root {
+    --pad: 7px;
+    --gap: 6px;
+  }
+  .topbar {
+    min-height: 32px;
+    padding: 3px var(--pad);
+    gap: 5px;
+  }
+  .brand strong {
+    font-size: 13px;
+  }
+  .context,
+  #clock,
+  .metric p,
+  .metric canvas,
+  .lg-line {
+    display: none;
+  }
+  #metrics {
+    gap: 4px;
+  }
+  .metric {
+    padding: 6px 7px;
+    border-radius: 12px;
+  }
+  .metric h2 {
+    font-size: 8.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .metric b {
+    font-size: 15px;
+  }
+  .metric small {
+    font-size: 9px;
+  }
+  #max-items {
+    gap: 4px;
+  }
+  .max-pill {
+    padding: 3px 6px;
+    font-size: 9.5px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+    border-radius: 10px;
+  }
+  .row-top {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 5px;
+  }
+  .panel {
+    padding: 7px;
+    border-radius: 14px;
+  }
+  .panel-head {
+    margin-bottom: 4px;
+  }
+  .panel-head h2 {
+    font-size: 11px;
+  }
+  #parts div {
+    font-size: 9.5px;
+    gap: 4px;
+  }
+  #parts b {
+    font-size: 9.5px;
+  }
+  .preview-foot {
+    font-size: 9.5px;
+  }
+  #source {
+    display: none;
+  }
+}

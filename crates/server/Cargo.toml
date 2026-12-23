@@ -1,0 +1,22 @@
+[package]
+name = "superfluid-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+superfluid-protocol.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+log.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+turbojpeg.workspace = true
+webrtc.workspace = true

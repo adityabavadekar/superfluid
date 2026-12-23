@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/client",
+    "crates/server",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+
+[workspace.dependencies]
+superfluid-protocol = { path = "crates/protocol" }
+anyhow = "1"
+async-channel = "2"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+log = "0.4.35"
+lz4_flex = "0.14.2"
+pinray = "0.2.9"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+turbojpeg = { version = "1.6.0", default-features = false, features = ["pkg-config"] }
+webrtc = "0.14"
+
+[profile.dev]
+debug = 0
+
+# Keep the default interactive build fast on per-pixel and per-packet paths.
+[profile.dev.package.superfluid-protocol]
+opt-level = 2
+[profile.dev.package.superfluid-client]
+opt-level = 2
+[profile.dev.package.superfluid-server]
+opt-level = 2
+[profile.dev.package.webrtc-sctp]
+opt-level = 2
+[profile.dev.package.dtls]
+opt-level = 2
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.webrtc-ice]
+opt-level = 2
+[profile.dev.package.webrtc-util]
+opt-level = 2
+[profile.dev.package.tokio]
+opt-level = 2
+[profile.dev.package.lz4_flex]
+opt-level = 3
+[profile.dev.package.crc]
+opt-level = 3
