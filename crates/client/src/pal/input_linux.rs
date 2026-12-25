@@ -2,8 +2,8 @@
 //!
 //! Registers **two separate** virtual devices so `libinput` / Wayland compositors
 //! (KWin, GNOME, Hyprland, Sway) classify each cleanly:
-//! 1. `Superfluid Virtual Pointer` — dedicated absolute pointer (`0..=1000`
-//!    matching Superfluid's normalized space directly) with `INPUT_PROP_DIRECT`
+//! 1. `Superfluid Virtual Pointer` — dedicated 16-bit absolute pointer (`0..=65535`
+//!    mapped from Superfluid's `0..=1000` normalized space) with `INPUT_PROP_DIRECT`
 //!    (`UI_SET_PROPBIT`) plus `BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE` and wheel axes.
 //!    Without `INPUT_PROP_DIRECT` (or when mixed with a full keyboard on one fd),
 //!    `libinput` ignores absolute pointer axes or treats them as a touchpad.
@@ -14,6 +14,7 @@
 //! remains [`DryRunActuator`](super::input_dry_run::DryRunActuator).
 
 use super::InputActuator;
+use crate::safety::KillSwitch;
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
@@ -22,7 +23,10 @@ use std::{
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
     process::Command,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use superfluid_protocol::{
@@ -40,6 +44,20 @@ const EV_ABS: u16 = 0x03;
 const SYN_REPORT: u16 = 0x00;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
+/// High-resolution 16-bit virtual digitizer range (`0..=65535`) eliminates the
+/// `-1..2 px` quantization bias caused by mapping `0..=1000` directly into
+/// libinput (`floor(x / 1001 * width)`).
+const ABS_AXIS_MAX: i32 = 65_535;
+/// Minimum focus-settle window (ms) between a pointer click and a following `Type`
+/// action so SPA/browser inputs finish focusing before the first keystroke arrives.
+/// Adds zero latency to click-only paths or when the planner already inserted a wait.
+const CLICK_TO_TYPE_SETTLE_MS: u64 = 180;
+/// Settle window (ms) after dialog/launcher-opening chords (`Ctrl+S`, `Ctrl+O`,
+/// `Ctrl+Shift+S`, `Alt+F2`, `Super`) so OS file/save dialogs finish focusing before typing.
+const DIALOG_KEY_TO_TYPE_SETTLE_MS: u64 = 380;
+/// Brief settle window (ms) after cell/field navigation keys (`Tab`, `Enter`, arrows)
+/// so spreadsheet cells and form inputs commit focus before the next `Type` begins.
+const NAV_KEY_TO_TYPE_SETTLE_MS: u64 = 55;
 const REL_HWHEEL: u16 = 0x06;
 const REL_WHEEL: u16 = 0x08;
 const BTN_LEFT: u16 = 0x110;
@@ -117,13 +135,23 @@ struct RawInputEvent {
 pub struct UinputActuator {
     pointer: Mutex<File>,
     keyboard: Mutex<File>,
+    /// Last emitted `(ABS_X, ABS_Y)` in `0..=ABS_AXIS_MAX` so we never let Linux
+    /// evdev suppress repeated identical coordinates after the user moves their
+    /// physical mouse.
+    last_abs: Mutex<Option<(i32, i32)>>,
+    /// Monotonic `now_ns()` deadline until which a following `Action::Type` waits
+    /// so clicks, dialog shortcuts (`Ctrl+S`), or spreadsheet cell keys (`Tab`/`Enter`)
+    /// finish transferring keyboard focus before the first character arrives.
+    type_settle_until_ns: AtomicU64,
     /// Inverse keycode map (`desired_os_code -> raw_uinput_code`) for active `keyd` remaps.
     keyd_inverse: HashMap<u16, u16>,
+    /// Shared killswitch/takeover gate checked mid-drag and mid-typing.
+    kill: Arc<KillSwitch>,
 }
 
 impl UinputActuator {
     /// Open `/dev/uinput` twice and create dedicated pointer + keyboard devices.
-    pub fn open() -> Result<Self> {
+    pub fn open(kill: Arc<KillSwitch>) -> Result<Self> {
         let pointer = Self::open_pointer()?;
         let keyboard = Self::open_keyboard()?;
         let keyd_inverse = detect_keyd_inverse_map();
@@ -139,7 +167,10 @@ impl UinputActuator {
         Ok(Self {
             pointer: Mutex::new(pointer),
             keyboard: Mutex::new(keyboard),
+            last_abs: Mutex::new(None),
+            type_settle_until_ns: AtomicU64::new(0),
             keyd_inverse,
+            kill,
         })
     }
 
@@ -178,7 +209,7 @@ impl UinputActuator {
                     absinfo: InputAbsInfo {
                         value: 0,
                         minimum: 0,
-                        maximum: COORD_MAX as i32,
+                        maximum: ABS_AXIS_MAX,
                         fuzz: 0,
                         flat: 0,
                         resolution: 1,
@@ -297,15 +328,32 @@ impl UinputActuator {
     }
 
     fn move_abs(&self, x: u16, y: u16) -> Result<()> {
-        Self::write_batch(
-            &self.pointer,
-            &[(EV_ABS, ABS_X, x as i32), (EV_ABS, ABS_Y, y as i32)],
-        )
+        // Add half-pixel center offset (~+26 in 0..=65535) to counter libinput/Wayland
+        // `floor()` truncation so normalized coordinates hit exact integer pixels (0.0 px bias).
+        let cx = (((x.min(COORD_MAX) as f64 / COORD_MAX as f64) * ABS_AXIS_MAX as f64) + 26.0)
+            .round()
+            .clamp(0.0, ABS_AXIS_MAX as f64) as i32;
+        let cy = (((y.min(COORD_MAX) as f64 / COORD_MAX as f64) * ABS_AXIS_MAX as f64) + 36.0)
+            .round()
+            .clamp(0.0, ABS_AXIS_MAX as f64) as i32;
+        // Linux evdev drops EV_ABS events whose value equals the virtual device's
+        // cached absinfo value, which breaks re-clicking the same (x, y) after the
+        // user moves their physical mouse. Emit a 1-unit (~0.02 px) sync nudge
+        // first when either axis matches so KWin/GNOME/libinput always warps cleanly.
+        let mut last = self.last_abs.lock().unwrap();
+        if last.is_none_or(|(lx, ly)| lx == cx || ly == cy) {
+            let nx = if cx > 0 { cx - 1 } else { cx + 1 };
+            let ny = if cy > 0 { cy - 1 } else { cy + 1 };
+            Self::write_batch(&self.pointer, &[(EV_ABS, ABS_X, nx), (EV_ABS, ABS_Y, ny)])?;
+        }
+        *last = Some((cx, cy));
+        drop(last);
+        Self::write_batch(&self.pointer, &[(EV_ABS, ABS_X, cx), (EV_ABS, ABS_Y, cy)])
     }
 
     async fn click_btn(&self, btn: u16) -> Result<()> {
         Self::write_batch(&self.pointer, &[(EV_KEY, btn, 1)])?;
-        sleep(Duration::from_millis(15)).await;
+        sleep(Duration::from_millis(8)).await;
         Self::write_batch(&self.pointer, &[(EV_KEY, btn, 0)])
     }
 
@@ -334,35 +382,56 @@ impl UinputActuator {
         }
         for &c in &codes {
             Self::write_batch(&self.keyboard, &[(EV_KEY, c, 1)])?;
-            sleep(Duration::from_millis(8)).await;
+            sleep(Duration::from_millis(3)).await;
         }
-        sleep(Duration::from_millis(12)).await;
+        sleep(Duration::from_millis(4)).await;
         for &c in codes.iter().rev() {
             Self::write_batch(&self.keyboard, &[(EV_KEY, c, 0)])?;
-            sleep(Duration::from_millis(6)).await;
+            sleep(Duration::from_millis(2)).await;
         }
         Ok(())
     }
 
+    fn arm_type_settle(&self, settle_ms: u64) {
+        if settle_ms == 0 {
+            return;
+        }
+        let deadline = now_ns().saturating_add(settle_ms.saturating_mul(1_000_000));
+        self.type_settle_until_ns.store(deadline, Ordering::Release);
+    }
+
     async fn type_text(&self, text: &str) -> Result<()> {
+        let deadline = self.type_settle_until_ns.swap(0, Ordering::AcqRel);
+        let mut settle_ms = remaining_settle_ms(deadline, now_ns());
+        while settle_ms > 0 {
+            if self.kill.is_action_aborted(now_ns()) {
+                bail!("cancelled_mid_action");
+            }
+            let slice = settle_ms.min(10);
+            sleep(Duration::from_millis(slice)).await;
+            settle_ms -= slice;
+        }
         let shift_code = self.tx_code(42);
         for ch in text.chars() {
+            if self.kill.is_action_aborted(now_ns()) {
+                bail!("cancelled_mid_action");
+            }
             if let Some((raw_code, shift)) = char_to_key(ch) {
                 let code = self.tx_code(raw_code);
                 if shift {
                     Self::write_batch(&self.keyboard, &[(EV_KEY, shift_code, 1)])?;
-                    sleep(Duration::from_millis(6)).await;
+                    sleep(Duration::from_millis(4)).await;
                     Self::write_batch(&self.keyboard, &[(EV_KEY, code, 1)])?;
-                    sleep(Duration::from_millis(8)).await;
+                    sleep(Duration::from_millis(5)).await;
                     Self::write_batch(&self.keyboard, &[(EV_KEY, code, 0)])?;
-                    sleep(Duration::from_millis(6)).await;
+                    sleep(Duration::from_millis(4)).await;
                     Self::write_batch(&self.keyboard, &[(EV_KEY, shift_code, 0)])?;
                 } else {
                     Self::write_batch(&self.keyboard, &[(EV_KEY, code, 1)])?;
-                    sleep(Duration::from_millis(6)).await;
+                    sleep(Duration::from_millis(5)).await;
                     Self::write_batch(&self.keyboard, &[(EV_KEY, code, 0)])?;
                 }
-                sleep(Duration::from_millis(6)).await;
+                sleep(Duration::from_millis(4)).await;
             }
         }
         Ok(())
@@ -396,41 +465,62 @@ impl InputActuator for UinputActuator {
                 Action::Move { x, y } => self.move_abs(*x, *y)?,
                 Action::Click { x, y } => {
                     self.move_abs(*x, *y)?;
-                    sleep(Duration::from_millis(16)).await;
+                    sleep(Duration::from_millis(4)).await;
                     self.click_btn(BTN_LEFT).await?;
+                    self.arm_type_settle(CLICK_TO_TYPE_SETTLE_MS);
                 }
                 Action::DoubleClick { x, y } => {
                     self.move_abs(*x, *y)?;
-                    sleep(Duration::from_millis(16)).await;
+                    sleep(Duration::from_millis(4)).await;
                     self.click_btn(BTN_LEFT).await?;
-                    sleep(Duration::from_millis(45)).await;
+                    sleep(Duration::from_millis(25)).await;
                     self.click_btn(BTN_LEFT).await?;
+                    self.arm_type_settle(CLICK_TO_TYPE_SETTLE_MS);
                 }
                 Action::RightClick { x, y } => {
                     self.move_abs(*x, *y)?;
-                    sleep(Duration::from_millis(16)).await;
+                    sleep(Duration::from_millis(4)).await;
                     self.click_btn(BTN_RIGHT).await?;
+                    self.arm_type_settle(CLICK_TO_TYPE_SETTLE_MS);
                 }
                 Action::Drag { x1, y1, x2, y2 } => {
                     self.move_abs(*x1, *y1)?;
-                    sleep(Duration::from_millis(18)).await;
+                    sleep(Duration::from_millis(4)).await;
                     Self::write_batch(&self.pointer, &[(EV_KEY, BTN_LEFT, 1)])?;
-                    sleep(Duration::from_millis(22)).await;
-                    let steps: i32 = 16;
+                    sleep(Duration::from_millis(6)).await;
+                    let steps: i32 = 10;
                     for s in 1..=steps {
+                        if self.kill.is_action_aborted(now_ns()) {
+                            let _ = Self::write_batch(&self.pointer, &[(EV_KEY, BTN_LEFT, 0)]);
+                            bail!("cancelled_mid_action");
+                        }
                         let cx = (*x1 as i32 + ((*x2 as i32 - *x1 as i32) * s) / steps)
                             .clamp(0, COORD_MAX as i32) as u16;
                         let cy = (*y1 as i32 + ((*y2 as i32 - *y1 as i32) * s) / steps)
                             .clamp(0, COORD_MAX as i32) as u16;
                         self.move_abs(cx, cy)?;
-                        sleep(Duration::from_millis(10)).await;
+                        sleep(Duration::from_millis(4)).await;
                     }
-                    sleep(Duration::from_millis(20)).await;
+                    sleep(Duration::from_millis(6)).await;
                     Self::write_batch(&self.pointer, &[(EV_KEY, BTN_LEFT, 0)])?;
                 }
                 Action::Scroll { dx, dy } => {
+                    // If the virtual pointer is parked on a top navbar or bottom dock,
+                    // hover (no click) into the scrollable viewport center before scrolling.
+                    let edge_lo = (180 * ABS_AXIS_MAX) / COORD_MAX as i32;
+                    let edge_hi = (930 * ABS_AXIS_MAX) / COORD_MAX as i32;
+                    let in_edge_bar = self
+                        .last_abs
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|(_, ly)| !(edge_lo..=edge_hi).contains(&ly));
+                    if in_edge_bar {
+                        self.move_abs(500, 500)?;
+                        sleep(Duration::from_millis(4)).await;
+                    }
                     // Linux REL_WHEEL expects wheel notches (+up / -down), typically 1..10.
-                    // If an LLM emits pixel deltas (e.g. `S 0 500`), normalize to safe notches.
+                    // If an LLM emits pixel deltas (e.g. `S 0 -500`), normalize to safe notches
+                    // and emit smooth discrete +/-1 ticks so Wayland browsers never drop them.
                     let norm_notch = |v: i16| -> i32 {
                         if v == 0 {
                             0
@@ -440,24 +530,81 @@ impl InputActuator for UinputActuator {
                             v as i32
                         }
                     };
-                    Self::write_batch(
-                        &self.pointer,
-                        &[
-                            (EV_REL, REL_HWHEEL, norm_notch(*dx)),
-                            (EV_REL, REL_WHEEL, norm_notch(*dy)),
-                        ],
-                    )?;
+                    let nx = norm_notch(*dx);
+                    let ny = norm_notch(*dy);
+                    let steps = nx.abs().max(ny.abs());
+                    for i in 0..steps {
+                        if self.kill.is_action_aborted(now_ns()) {
+                            bail!("cancelled_mid_action");
+                        }
+                        let mut batch = Vec::with_capacity(2);
+                        if i < nx.abs() {
+                            batch.push((EV_REL, REL_HWHEEL, nx.signum()));
+                        }
+                        if i < ny.abs() {
+                            batch.push((EV_REL, REL_WHEEL, ny.signum()));
+                        }
+                        if !batch.is_empty() {
+                            Self::write_batch(&self.pointer, &batch)?;
+                            if i + 1 < steps {
+                                sleep(Duration::from_millis(4)).await;
+                            }
+                        }
+                    }
                 }
                 Action::Type { text } => self.type_text(text).await?,
-                Action::Key { chord } => self.press_chord(chord).await?,
+                Action::Key { chord } => {
+                    self.press_chord(chord).await?;
+                    self.arm_type_settle(key_chord_to_type_settle_ms(chord));
+                }
                 Action::Wait { duration_ms } => {
-                    sleep(Duration::from_millis(*duration_ms)).await;
+                    let mut remaining = *duration_ms;
+                    while remaining > 0 {
+                        if self.kill.is_action_aborted(now_ns()) {
+                            bail!("cancelled_mid_action");
+                        }
+                        let step_ms = remaining.min(10);
+                        sleep(Duration::from_millis(step_ms)).await;
+                        remaining -= step_ms;
+                    }
                 }
                 Action::Noop => {}
             }
             let _ = duration_hint_ms;
             Ok(now_ns() - begin)
         })
+    }
+}
+
+/// Returns how many milliseconds `Action::Type` should still wait before emitting
+/// its first keystroke for a pending focus/dialog-open deadline.
+fn remaining_settle_ms(deadline_ns: u64, now_ns: u64) -> u64 {
+    if deadline_ns <= now_ns {
+        return 0;
+    }
+    (deadline_ns - now_ns).div_ceil(1_000_000)
+}
+
+/// Classifies how long a key chord needs to settle before an immediately following
+/// `Action::Type` starts typing (e.g., Save/Open dialogs vs. spreadsheet cell moves).
+fn key_chord_to_type_settle_ms(chord: &str) -> u64 {
+    let norm: String = chord
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    match norm.as_str() {
+        "primarymod+s" | "ctrl+s" | "primarymod+shift+s" | "ctrl+shift+s" | "primarymod+o"
+        | "ctrl+o" | "primarymod+p" | "ctrl+p" | "primarymod+f" | "ctrl+f" | "primarymod+l"
+        | "ctrl+l" | "primarymod+t" | "ctrl+t" | "alt+f2" | "super" | "meta" => {
+            DIALOG_KEY_TO_TYPE_SETTLE_MS
+        }
+        "tab" | "shift+tab" | "enter" | "return" | "escape" | "esc" | "left" | "right" | "up"
+        | "down" | "arrowleft" | "arrowright" | "arrowup" | "arrowdown" => {
+            NAV_KEY_TO_TYPE_SETTLE_MS
+        }
+        _ => 0,
     }
 }
 
@@ -748,5 +895,29 @@ f9 = C-super-left
         // To deliver OS CapsLock (58), emit physical Escape (1) so keyd maps 1 -> 58.
         assert_eq!(inv.get(&58), Some(&1));
         assert_eq!(inv.len(), 3);
+    }
+
+    #[test]
+    fn type_settle_waits_only_remaining_focus_and_dialog_windows() {
+        assert_eq!(remaining_settle_ms(0, 500_000_000), 0);
+        assert_eq!(remaining_settle_ms(1_180_000_000, 1_030_000_000), 150);
+        assert_eq!(remaining_settle_ms(1_180_000_000, 1_250_000_000), 0);
+        assert_eq!(
+            key_chord_to_type_settle_ms("PrimaryMod+s"),
+            DIALOG_KEY_TO_TYPE_SETTLE_MS
+        );
+        assert_eq!(
+            key_chord_to_type_settle_ms("Ctrl+Shift+S"),
+            DIALOG_KEY_TO_TYPE_SETTLE_MS
+        );
+        assert_eq!(
+            key_chord_to_type_settle_ms("Tab"),
+            NAV_KEY_TO_TYPE_SETTLE_MS
+        );
+        assert_eq!(
+            key_chord_to_type_settle_ms("Enter"),
+            NAV_KEY_TO_TYPE_SETTLE_MS
+        );
+        assert_eq!(key_chord_to_type_settle_ms("PrimaryMod+b"), 0);
     }
 }

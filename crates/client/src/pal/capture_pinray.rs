@@ -13,6 +13,32 @@ use std::{
 };
 use superfluid_protocol::now_ns;
 
+/// A restored portal grant can silently target a secondary display. On KDE
+/// Wayland ask the user to choose when more than one output is enabled.
+/// Bound startup cost and preserve normal grant handling elsewhere.
+pub async fn multiple_outputs() -> bool {
+    if !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
+    let probe = tokio::process::Command::new("kscreen-doctor")
+        .arg("-j")
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(500), probe).await else {
+        return false;
+    };
+    out.status.success() && several_enabled(&out.stdout)
+}
+
+fn several_enabled(data: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) else {
+        return false;
+    };
+    v["outputs"]
+        .as_array()
+        .is_some_and(|outputs| outputs.iter().filter(|o| o["enabled"] == true).count() > 1)
+}
+
 pub struct PinraySource {
     pub choose_screen: bool,
     pub target_fps: u32,
@@ -54,7 +80,11 @@ fn stream(
     {
         builder = builder.restore_token(token);
     }
-    eprintln!("Desktop capture • select a display if prompted");
+    if choose_screen {
+        eprintln!("Desktop capture • choose the display to control");
+    } else {
+        eprintln!("Desktop capture • select a display if prompted");
+    }
     let mut session = builder.build()?;
     session.start()?;
     if let (Some(path), Some(token)) = (token_path, session.restore_token())
@@ -151,6 +181,17 @@ fn save_grant(path: &Path, token: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_active_outputs_require_selection() {
+        assert!(super::several_enabled(
+            br#"{"outputs":[{"enabled":true},{"enabled":true}]}"#
+        ));
+        assert!(!super::several_enabled(
+            br#"{"outputs":[{"enabled":true},{"enabled":false}]}"#
+        ));
+        assert!(!super::several_enabled(b"invalid"));
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

@@ -403,6 +403,10 @@ main {
   display: block;
 }
 
+.preview-stage img[hidden] {
+  display: none;
+}
+
 .preview-overlay {
   position: absolute;
   top: 8px;
@@ -566,16 +570,25 @@ main {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
+  padding: 7px 9px;
+}
+
+.state-head {
+  margin-bottom: 0;
+  justify-content: flex-start;
+  gap: 6px;
 }
 
 .sys-headline {
-  padding: 7px 12px;
-  border-radius: var(--r-md);
+  flex: 1;
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
   background: var(--surface-high);
   color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -599,16 +612,16 @@ main {
 .sys-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 4px;
 }
 
 .sys-tile {
-  padding: 7px 10px;
-  border-radius: var(--r-md);
+  padding: 4px 8px;
+  border-radius: 10px;
   background: var(--surface-high);
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -641,25 +654,18 @@ main {
 }
 
 .sys-k {
-  font-size: 9.5px;
-  font-weight: 600;
+  flex: none;
+  font-size: 9px;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: var(--muted);
 }
 
 .sys-v {
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 600;
   color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.sys-sub {
-  font-size: 10px;
-  color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -866,11 +872,27 @@ main {
     grid-template-rows: auto auto;
   }
   .preview-stage {
+    flex: none;
+    width: 100%;
     aspect-ratio: 16 / 9;
+    min-height: 110px;
     max-height: 30vh;
   }
   .chart-card {
     min-height: 170px;
+  }
+  .cmd-top {
+    align-items: flex-start;
+  }
+  .cmd-prompt,
+  .cmd-raw,
+  .cmd-detail,
+  .sys-headline,
+  .sys-v {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    word-break: break-word;
   }
 }
 
@@ -950,5 +972,38 @@ main {
   }
   #source {
     display: none;
+  }
+  /* Mobile: never ellipsize latest command or system tiles; show full text cleanly */
+  .cmd-top {
+    align-items: flex-start;
+  }
+  .cmd-prompt,
+  .cmd-raw,
+  .cmd-detail,
+  .sys-headline,
+  .sys-v {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    word-break: break-word;
+  }
+  .state-card {
+    padding: 6px 7px;
+    gap: 4px;
+  }
+  .sys-grid {
+    gap: 3px;
+  }
+  .sys-tile {
+    padding: 3px 6px;
+    border-radius: 8px;
+    gap: 4px;
+  }
+  .sys-k {
+    font-size: 8.5px;
+  }
+  .sys-v {
+    font-size: 10px;
+    line-height: 1.25;
   }
 }

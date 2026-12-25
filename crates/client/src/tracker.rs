@@ -10,7 +10,7 @@
 
 use crate::{
     diff::{FRAME_H, FRAME_W},
-    ring::FrameRing,
+    ring::FrameSnapshot,
 };
 use superfluid_protocol::dsl::COORD_MAX;
 
@@ -40,12 +40,15 @@ pub enum TrackResult {
 }
 
 /// Pluggable coordinate re-binding strategy (allows ablation against passthrough).
+/// Operates on cloned [`FrameSnapshot`] handles so callers release the ring mutex
+/// before running NCC computation.
 pub trait TargetTracker: Send + Sync {
     #[allow(dead_code)]
     fn name(&self) -> &'static str;
     fn rebind(
         &self,
-        ring: &FrameRing,
+        frames: &[FrameSnapshot],
+        ring_has_frames: bool,
         frame_id: u64,
         norm_x: u16,
         norm_y: u16,
@@ -64,7 +67,8 @@ impl TargetTracker for PassthroughTracker {
 
     fn rebind(
         &self,
-        _ring: &FrameRing,
+        _frames: &[FrameSnapshot],
+        _ring_has_frames: bool,
         _frame_id: u64,
         norm_x: u16,
         norm_y: u16,
@@ -90,17 +94,31 @@ impl TargetTracker for NccPatchTracker {
 
     fn rebind(
         &self,
-        ring: &FrameRing,
+        frames: &[FrameSnapshot],
+        ring_has_frames: bool,
         frame_id: u64,
         norm_x: u16,
         norm_y: u16,
         actuator_latency_ms: f32,
     ) -> TrackResult {
-        let frames = ring.frames_from(frame_id);
         let init_cx = (norm_x as usize * (FRAME_W - 1) / COORD_MAX as usize) as isize;
         let init_cy = (norm_y as usize * (FRAME_H - 1) / COORD_MAX as usize) as isize;
-        if frames.len() < 2 {
-            // No drift window available (frame already live or evicted): pass through safely.
+        if frames.is_empty() {
+            // If newer frames exist in the ring and the action referenced a historical
+            // frame that has already been evicted, never click blindly on stale coords.
+            if frame_id > 0 && ring_has_frames {
+                return TrackResult::Aborted { confidence: 0.0 };
+            }
+            return TrackResult::Tracked {
+                x: norm_x,
+                y: norm_y,
+                correction_px: 0.0,
+                velocity_px_per_ms: (0.0, 0.0),
+                confidence: 1.0,
+            };
+        }
+        if frames.len() == 1 {
+            // Action references the exact current live frame (zero frames elapsed).
             return TrackResult::Tracked {
                 x: norm_x,
                 y: norm_y,
@@ -110,10 +128,14 @@ impl TargetTracker for NccPatchTracker {
             };
         }
 
-        // Clamp center so the 48x48 template fits completely inside the frame.
+        // Clamp patch center so the 48x48 template fits completely inside the frame,
+        // while preserving the exact displacement relative to `clamped_init` so
+        // stationary targets near screen edges are never shifted inward.
         let clamp_c = |v: isize, max: usize| v.clamp(PATCH_HALF, max as isize - PATCH_HALF - 1);
-        let mut cx = clamp_c(init_cx, FRAME_W);
-        let mut cy = clamp_c(init_cy, FRAME_H);
+        let clamped_init_cx = clamp_c(init_cx, FRAME_W);
+        let clamped_init_cy = clamp_c(init_cy, FRAME_H);
+        let mut cx = clamped_init_cx;
+        let mut cy = clamped_init_cy;
         let mut template = extract_zero_mean_patch(&frames[0].luma, cx, cy);
         let mut tmpl_norm = patch_norm(&template);
         if tmpl_norm < 1e-3 {
@@ -148,6 +170,20 @@ impl TargetTracker for NccPatchTracker {
                 match_patch(img, &template, tmpl_norm, cx, cy, SEARCH_RADIUS);
             last_conf = best_ncc;
             if best_ncc < MIN_CONFIDENCE {
+                // Distinguish a real scene cut / layout shift from a stationary UI
+                // button whose 48x48 patch changed locally due to a hover highlight,
+                // focus ring, blinking caret, or cursor arrow. If >96% of the screen
+                // is unchanged, keep the original stationary coordinate instead of
+                // falsely aborting the click.
+                if global_changed_frac(&frames[0].luma, img) < 0.04 {
+                    return TrackResult::Tracked {
+                        x: norm_x,
+                        y: norm_y,
+                        correction_px: 0.0,
+                        velocity_px_per_ms: (0.0, 0.0),
+                        confidence: best_ncc.max(0.0),
+                    };
+                }
                 return TrackResult::Aborted {
                     confidence: best_ncc,
                 };
@@ -172,13 +208,24 @@ impl TargetTracker for NccPatchTracker {
             idx += stride;
         }
 
-        // Apply velocity lead compensation clamped within bounds.
-        let lead_x = (cx as f32 + vel.0 * actuator_latency_ms).clamp(0.0, (FRAME_W - 1) as f32);
-        let lead_y = (cy as f32 + vel.1 * actuator_latency_ms).clamp(0.0, (FRAME_H - 1) as f32);
+        // Apply tracked displacement + velocity lead relative to the original
+        // un-clamped target coordinate so edge targets stay pixel-accurate.
+        let delta_x = (cx - clamped_init_cx) as f32 + vel.0 * actuator_latency_ms;
+        let delta_y = (cy - clamped_init_cy) as f32 + vel.1 * actuator_latency_ms;
+        let lead_x = (init_cx as f32 + delta_x).clamp(0.0, (FRAME_W - 1) as f32);
+        let lead_y = (init_cy as f32 + delta_y).clamp(0.0, (FRAME_H - 1) as f32);
         let dx = lead_x - init_cx as f32;
         let dy = lead_y - init_cy as f32;
-        let out_x = ((lead_x / (FRAME_W - 1) as f32) * COORD_MAX as f32).round() as u16;
-        let out_y = ((lead_y / (FRAME_H - 1) as f32) * COORD_MAX as f32).round() as u16;
+        let out_x = if dx.abs() < 1e-3 {
+            norm_x
+        } else {
+            ((lead_x / (FRAME_W - 1) as f32) * COORD_MAX as f32).round() as u16
+        };
+        let out_y = if dy.abs() < 1e-3 {
+            norm_y
+        } else {
+            ((lead_y / (FRAME_H - 1) as f32) * COORD_MAX as f32).round() as u16
+        };
         TrackResult::Tracked {
             x: out_x.min(COORD_MAX),
             y: out_y.min(COORD_MAX),
@@ -215,6 +262,27 @@ fn extract_zero_mean_patch(img: &[u8], cx: isize, cy: isize) -> [f32; 24 * 24] {
 
 fn patch_norm(patch: &[f32; 24 * 24]) -> f32 {
     patch.iter().map(|v| v * v).sum::<f32>().sqrt()
+}
+
+/// Fast coarse fraction of pixels across the full `640x360` luma frame that
+/// changed by more than 16 luma levels (stride-8 grid: 3,600 samples, ~10 us).
+fn global_changed_frac(a: &[u8], b: &[u8]) -> f32 {
+    let mut changed = 0usize;
+    let mut total = 0usize;
+    for y in (0..FRAME_H).step_by(8) {
+        let row = y * FRAME_W;
+        for x in (0..FRAME_W).step_by(8) {
+            total += 1;
+            if a[row + x].abs_diff(b[row + x]) > 16 {
+                changed += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        changed as f32 / total as f32
+    }
 }
 
 /// Coarse-to-fine NCC search around `(cx, cy)` within `±radius`.
@@ -254,6 +322,14 @@ fn match_patch(
         if denom < 1e-3 { 0.0 } else { dot / denom }
     };
 
+    // Stationary-first fast path: if the target still correlates strongly at its
+    // exact previous coordinate, skip the full search so repetitive grids/tables
+    // never false-match a neighboring identical cell and static screens stay <0.02 ms.
+    let zero_ncc = eval(cx, cy);
+    if zero_ncc >= 0.88 {
+        return (cx, cy, zero_ncc);
+    }
+
     // Coarse pass at stride 2.
     let (mut best_x, mut best_y, mut best_ncc) = (cx, cy, -1.0f32);
     let mut py = min_y;
@@ -292,14 +368,14 @@ fn match_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ring::LUMA_LEN;
+    use crate::ring::{FrameRing, LUMA_LEN};
 
     fn draw_target(cx: usize, cy: usize) -> Vec<u8> {
         let mut img = vec![30u8; LUMA_LEN];
         for dy in 0..24 {
             for dx in 0..24 {
-                let x = (cx - 12 + dx).min(FRAME_W - 1);
-                let y = (cy - 12 + dy).min(FRAME_H - 1);
+                let x = (cx.saturating_sub(12) + dx).min(FRAME_W - 1);
+                let y = (cy.saturating_sub(12) + dy).min(FRAME_H - 1);
                 // High-contrast asymmetric quadrant target for unique NCC peak.
                 img[y * FRAME_W + x] = if (dx < 12) ^ (dy < 12) { 230 } else { 60 };
             }
@@ -318,7 +394,8 @@ mod tests {
         let tracker = NccPatchTracker;
         let norm_x = (200 * COORD_MAX as usize / (FRAME_W - 1)) as u16;
         let norm_y = (180 * COORD_MAX as usize / (FRAME_H - 1)) as u16;
-        let res = tracker.rebind(&ring, 0, norm_x, norm_y, 20.0);
+        let (frames, has) = ring.snapshot_from(0);
+        let res = tracker.rebind(&frames, has, 0, norm_x, norm_y, 20.0);
         let TrackResult::Tracked {
             x,
             y,
@@ -362,9 +439,76 @@ mod tests {
         ring.push_luma(1, 50_000_000, &cut);
         let norm_x = (200 * COORD_MAX as usize / (FRAME_W - 1)) as u16;
         let norm_y = (180 * COORD_MAX as usize / (FRAME_H - 1)) as u16;
+        let (frames, has) = ring.snapshot_from(0);
         assert!(matches!(
-            NccPatchTracker.rebind(&ring, 0, norm_x, norm_y, 0.0),
+            NccPatchTracker.rebind(&frames, has, 0, norm_x, norm_y, 0.0),
             TrackResult::Aborted { .. }
         ));
+    }
+
+    #[test]
+    fn stationary_button_with_cursor_or_hover_does_not_abort() {
+        let mut ring = FrameRing::new(4);
+        let base = draw_target(200, 180);
+        let mut hovered = base.clone();
+        // Invert only the 24x24 target patch (simulating button hover highlight or cursor
+        // arrow covering the button) while keeping >99% of the screen identical.
+        for dy in 0..24 {
+            for dx in 0..24 {
+                let x = 200 - 12 + dx;
+                let y = 180 - 12 + dy;
+                hovered[y * FRAME_W + x] = 255 - hovered[y * FRAME_W + x];
+            }
+        }
+        ring.push_luma(0, 0, &base);
+        ring.push_luma(1, 50_000_000, &hovered);
+        let norm_x = (200 * COORD_MAX as usize / (FRAME_W - 1)) as u16;
+        let norm_y = (180 * COORD_MAX as usize / (FRAME_H - 1)) as u16;
+        let (frames, has) = ring.snapshot_from(0);
+        let res = NccPatchTracker.rebind(&frames, has, 0, norm_x, norm_y, 8.0);
+        assert!(
+            matches!(res, TrackResult::Tracked { x, y, .. } if x == norm_x && y == norm_y),
+            "expected stationary hover/cursor click to proceed, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn aborts_when_historical_frame_was_evicted() {
+        let mut ring = FrameRing::new(3);
+        for id in 10..15u64 {
+            ring.push_luma(id, id * 33_000_000, &draw_target(200, 180));
+        }
+        // Frame 10 was evicted (ring holds 12, 13, 14). Must abort, not trust confidence=1.0!
+        let (frames, has) = ring.snapshot_from(10);
+        assert!(frames.is_empty());
+        assert_eq!(
+            NccPatchTracker.rebind(&frames, has, 10, 500, 500, 0.0),
+            TrackResult::Aborted { confidence: 0.0 }
+        );
+    }
+
+    #[test]
+    fn stationary_edge_target_never_shifts_inward() {
+        let mut ring = FrameRing::new(4);
+        let img = draw_target(16, 16);
+        ring.push_luma(1, 0, &img);
+        ring.push_luma(2, 50_000_000, &img);
+        // Target near top-left edge (x=14, y=20 in normalized 0..1000 -> ~9px, 7px in 640x360).
+        let (frames, has) = ring.snapshot_from(1);
+        let res = NccPatchTracker.rebind(&frames, has, 1, 14, 20, 8.0);
+        let TrackResult::Tracked {
+            x,
+            y,
+            correction_px,
+            ..
+        } = res
+        else {
+            panic!("expected Tracked, got {res:?}");
+        };
+        assert_eq!((x, y), (14, 20), "edge target shifted to ({x}, {y})");
+        assert!(
+            correction_px < 1e-3,
+            "expected 0 shift, got {correction_px}"
+        );
     }
 }

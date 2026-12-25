@@ -6,7 +6,8 @@
 //! `curl` subprocess forks, zero temp header files, and `0 ms` DNS/TCP/TLS
 //! overhead on warm turns.
 
-use super::{PlanRequest, StreamingBackend, UsageStats, prompt::SYSTEM_PREFIX};
+use super::{PlanRequest, StreamingBackend, UsageStats};
+use crate::prompts::{UNIFIED_DSL_SYSTEM, user_message_with_memory};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
@@ -36,8 +37,25 @@ pub fn shared_http_client() -> &'static reqwest::Client {
 /// `EndOfTurn` fires (`$0` API cost).
 pub fn warm_gemini_connection() {
     tokio::spawn(async {
+        let warm_url = match (
+            std::env::var("VERTEX_PROJECT")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            std::env::var("VERTEX_ACCESS_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(_), Some(_)) => {
+                let loc = std::env::var("VERTEX_LOCATION")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "asia-south1".into());
+                format!("https://{loc}-aiplatform.googleapis.com/")
+            }
+            _ => "https://generativelanguage.googleapis.com/".into(),
+        };
         let _ = shared_http_client()
-            .head("https://generativelanguage.googleapis.com/")
+            .head(&warm_url)
             .timeout(Duration::from_secs(3))
             .send()
             .await;
@@ -104,49 +122,66 @@ impl GeminiBackend {
             }));
         }
 
-        let mut text = String::new();
-        text.push_str("User command: ");
-        text.push_str(&req.user_prompt);
-        if req.system_prompt.is_none() {
-            text.push_str("\n(Coordinates: x=left->right 0..1000, y=top->bottom 0..1000. Always emit two lines with verb C/M/D/R/S/T/K/W/N, e.g.:\nACT\nC 500 300)");
-        }
-        if !req.recalled_context.is_empty() {
-            text.push_str("\n\nRecalled memory:\n");
-            for item in &req.recalled_context {
-                text.push_str("- ");
-                text.push_str(item);
-                text.push('\n');
-            }
-        }
-        if !req.episodic_summary.is_empty() {
-            text.push_str("\n\nRecent context:\n");
-            text.push_str(&req.episodic_summary);
-        }
+        let text = user_message_with_memory(req, true);
         parts.push(json!({"text": text}));
 
         // Keep initial `[system_instruction, initial_user(image+prompt)]` byte-identical
-        // across pipelined micro-steps and append compact `(model, user)` deltas so
-        // Gemini's implicit prefix cache reuses the initial image & desktop context.
+        // across multi-step turns and append `(model, user[+fresh_image])` deltas so
+        // Gemini's implicit prefix cache reuses earlier context while older images prune cleanly.
         let mut contents = vec![json!({"role": "user", "parts": parts})];
-        for (assistant_out, followup) in &req.chain_turns {
-            contents.push(json!({"role": "model", "parts": [{"text": assistant_out}]}));
-            contents.push(json!({"role": "user", "parts": [{"text": followup}]}));
+        for turn in &req.chain_turns {
+            contents.push(json!({"role": "model", "parts": [{"text": turn.assistant}]}));
+            let mut u_parts = Vec::new();
+            if let Some(frame) = &turn.jpeg
+                && !frame.is_empty()
+            {
+                u_parts.push(json!({
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": B64.encode(frame)
+                    }
+                }));
+            }
+            u_parts.push(json!({"text": turn.user}));
+            contents.push(json!({"role": "user", "parts": u_parts}));
         }
 
-        let sys = req.system_prompt.unwrap_or(SYSTEM_PREFIX);
+        let sys = req.system_prompt.as_deref().unwrap_or(UNIFIED_DSL_SYSTEM);
+        let thinking_budget = req
+            .thinking_budget_override
+            .unwrap_or(if req.escalate_model { 512 } else { 0 });
+        // Gemini counts `thinkingBudget` tokens against `maxOutputTokens`; ensure
+        // enough headroom for the JSON/DSL payload even when thinking is active.
         let max_out = if req.system_prompt.is_some() {
-            1536
+            (thinking_budget + 1024).max(1536)
         } else {
             48
         };
+        let media_res = req
+            .media_resolution_override
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("SUPERFLUID_MEDIA_RESOLUTION")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "MEDIA_RESOLUTION_MEDIUM".into());
+        let mut gen_cfg = json!({
+            "temperature": 0,
+            "maxOutputTokens": max_out,
+            "mediaResolution": media_res,
+            "thinkingConfig": {"thinkingBudget": thinking_budget}
+        });
+        if req.system_prompt.is_some()
+            && (!crate::prompts::is_dsl_mode() || req.thinking_budget_override.is_some())
+            && let Some(obj) = gen_cfg.as_object_mut()
+        {
+            obj.insert("responseMimeType".into(), json!("application/json"));
+        }
         json!({
             "system_instruction": {"parts": [{"text": sys}]},
             "contents": contents,
-            "generationConfig": {
-                "temperature": 0,
-                "maxOutputTokens": max_out,
-                "thinkingConfig": {"thinkingBudget": 0}
-            }
+            "generationConfig": gen_cfg
         })
     }
 }
@@ -164,16 +199,46 @@ impl StreamingBackend for GeminiBackend {
     ) -> BoxFuture<'a, Result<UsageStats>> {
         Box::pin(async move {
             let body = serde_json::to_vec(&Self::build_payload(&req))?;
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
-                self.model
-            );
-            let send_fut = shared_http_client()
-                .post(&url)
-                .header("content-type", "application/json")
-                .header("x-goog-api-key", &self.api_key)
-                .body(body)
-                .send();
+            // Optional Vertex AI regional endpoint (e.g. `VERTEX_LOCATION=asia-south1`,
+            // `VERTEX_PROJECT=<id>`, `VERTEX_ACCESS_TOKEN=<oauth-token>`) for lower RTT
+            // from South Asia; defaults to Gemini Developer API.
+            let vertex_project = std::env::var("VERTEX_PROJECT")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let vertex_token = std::env::var("VERTEX_ACCESS_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let (url, req_builder) = if let (Some(project), Some(token)) =
+                (vertex_project, vertex_token)
+            {
+                let loc = std::env::var("VERTEX_LOCATION")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "asia-south1".into());
+                let v_url = format!(
+                    "https://{loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{loc}/publishers/google/models/{}:streamGenerateContent?alt=sse",
+                    self.model
+                );
+                let rb = shared_http_client()
+                    .post(&v_url)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(body);
+                (v_url, rb)
+            } else {
+                let d_url = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+                    self.model
+                );
+                let rb = shared_http_client()
+                    .post(&d_url)
+                    .header("content-type", "application/json")
+                    .header("x-goog-api-key", &self.api_key)
+                    .body(body);
+                (d_url, rb)
+            };
+            let _ = &url;
+            let send_fut = req_builder.send();
             let mut resp = tokio::select! {
                 _ = cancel.cancelled() => return Ok(UsageStats::default()),
                 res = send_fut => res.context("Gemini HTTP/2 request failed")?,

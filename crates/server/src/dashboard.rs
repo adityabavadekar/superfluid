@@ -33,8 +33,20 @@ pub type SignalHandler = Arc<
         + Sync,
 >;
 
+/// Options passed from HTTP `/intent` to the server intent dispatcher.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IntentOpts {
+    pub live: bool,
+    /// True when triggered speculatively on `EagerEndOfTurn` (buffer actions, zero OS side effects until commit).
+    pub speculative: bool,
+    /// Random mic turn identifier for opt-in, exact-transcript previews.
+    pub speech_turn: Option<u64>,
+    /// True when triggered mid-sentence on a stabilized prefix clause (reversible navigation only).
+    pub early_clause: bool,
+}
+
 pub type IntentHandler = Arc<
-    dyn Fn(String, bool) -> superfluid_protocol::transport::BoxFuture<'static, Result<Value>>
+    dyn Fn(String, IntentOpts) -> superfluid_protocol::transport::BoxFuture<'static, Result<Value>>
         + Send
         + Sync,
 >;
@@ -50,12 +62,16 @@ pub type VoiceHandler = Arc<
 >;
 
 pub type PreemptHandler = Arc<
-    dyn Fn(String) -> superfluid_protocol::transport::BoxFuture<'static, Result<Value>>
+    dyn Fn(String, Option<u64>) -> superfluid_protocol::transport::BoxFuture<'static, Result<Value>>
         + Send
         + Sync,
 >;
 
 pub type PrefillHandler = Arc<
+    dyn Fn() -> superfluid_protocol::transport::BoxFuture<'static, Result<Value>> + Send + Sync,
+>;
+
+pub type RevealModalHandler = Arc<
     dyn Fn() -> superfluid_protocol::transport::BoxFuture<'static, Result<Value>> + Send + Sync,
 >;
 
@@ -77,6 +93,7 @@ pub struct Handlers {
     pub voice: VoiceHandler,
     pub preempt: PreemptHandler,
     pub prefill: PrefillHandler,
+    pub reveal_modal: RevealModalHandler,
 }
 
 #[derive(Clone)]
@@ -87,6 +104,7 @@ struct AppState {
     voice: VoiceHandler,
     preempt: PreemptHandler,
     prefill: PrefillHandler,
+    reveal_modal: RevealModalHandler,
 }
 
 pub fn preview(data: Bytes) {
@@ -142,6 +160,7 @@ async fn frame(
 ) -> Result<([(header::HeaderName, &'static str); 2], Bytes), StatusCode> {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && site != "same-origin"
+        && site != "none"
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -149,12 +168,16 @@ async fn frame(
     if query.get("k").map(String::as_str) != expected || expected.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
+    let bytes = IMAGE.lock().unwrap().clone();
+    if bytes.is_empty() {
+        return Err(StatusCode::NO_CONTENT);
+    }
     Ok((
         [
             (header::CONTENT_TYPE, "image/jpeg"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        IMAGE.lock().unwrap().clone(),
+        bytes,
     ))
 }
 
@@ -181,7 +204,12 @@ async fn submit_intent(
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing 'prompt' string".into()))?
         .to_string();
     let live = body["live"].as_bool().unwrap_or(false);
-    if let Some(provider) = body["stt_provider"].as_str().filter(|s| !s.is_empty()) {
+    let speculative = body["speculative"].as_bool().unwrap_or(false);
+    let early_clause = body["early_clause"].as_bool().unwrap_or(false);
+    if !speculative
+        && !early_clause
+        && let Some(provider) = body["stt_provider"].as_str().filter(|s| !s.is_empty())
+    {
         let model = body["stt_model"].as_str().unwrap_or("");
         let stt_ms = body["stt_ms"].as_f64().unwrap_or(0.0).max(0.0);
         let stt_ns = (stt_ms * 1e6) as u64;
@@ -196,10 +224,18 @@ async fn submit_intent(
             "live": live
         }));
     }
-    (state.intent)(text, live)
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    (state.intent)(
+        text,
+        IntentOpts {
+            live,
+            speculative,
+            speech_turn: body["speech_turn"].as_u64(),
+            early_clause,
+        },
+    )
+    .await
+    .map(Json)
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn submit_voice(
@@ -264,10 +300,11 @@ async fn submit_preempt(
     State(state): State<AppState>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let speech_turn = body.as_ref().and_then(|Json(v)| v["speech_turn"].as_u64());
     let reason = body
         .and_then(|Json(v)| v["reason"].as_str().map(str::to_string))
         .unwrap_or_else(|| "voice_barge_in".into());
-    (state.preempt)(reason)
+    (state.preempt)(reason, speech_turn)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -284,8 +321,19 @@ async fn submit_prefill(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Deterministic zero-LLM clipped modal probe & auto-reveal (catches ephemeral
+/// 3-4px fading overlay scrollbars and reveals hidden bottom dialog buttons).
+async fn submit_reveal_modal(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    (state.reveal_modal)()
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 /// Accept structured lifecycle/health/error telemetry from companion services
-/// (`live_mic.py`, `overlay_hud.py`, launchers) and write them into the active
+/// (`superfluid-mic`, `superfluid-hud`, launchers) and write them into the active
 /// session's `logs/superfluid.jsonl`. Never log secrets or raw media bytes.
 async fn submit_telemetry(
     Json(mut body): Json<Value>,
@@ -338,6 +386,7 @@ pub async fn start(
         voice: handlers.voice,
         preempt: handlers.preempt,
         prefill: handlers.prefill,
+        reveal_modal: handlers.reveal_modal,
     };
     let app = Router::new()
         .route(
@@ -369,6 +418,7 @@ pub async fn start(
         .route("/intent", post(submit_intent))
         .route("/preempt", post(submit_preempt))
         .route("/prefill", post(submit_prefill))
+        .route("/reveal_modal", post(submit_reveal_modal))
         .route("/overlay", post(submit_overlay))
         .route("/telemetry", post(submit_telemetry))
         .route(

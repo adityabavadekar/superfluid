@@ -26,6 +26,9 @@ pub struct AnswerResponse {
 /// Metadata accompanying an action streamed from server to client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionEnvelope {
+    /// Monotonic server-assigned action ID for explicit execution acknowledgement.
+    #[serde(default)]
+    pub action_id: u64,
     /// Monotonic intent epoch that produced this action.
     pub epoch: u64,
     /// Historical frame ID the planner looked at when emitting this action.
@@ -51,12 +54,65 @@ fn default_committed() -> bool {
     true
 }
 
+/// Minimal compositor-agnostic snapshot of one desktop window on the client machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: String,
+    pub title: String,
+    pub app_id: String,
+    pub focused: bool,
+}
+
+/// OS shell / window-manager RPC sent from `superfluid-server` to `superfluid-client`.
+/// Every OS query and side effect runs on the client machine, never on the server host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ShellRequest {
+    ListWindows,
+    LaunchUrl { url: String },
+    LaunchApp { app: String },
+    FocusWindow { id: String },
+    CurrentDesktop,
+    SwitchDesktop { target: String },
+    OpenLauncher,
+    RunReadonlyCmd { cmd: String },
+    SnapshotForLlm,
+}
+
+/// RPC reply sent from `superfluid-client` back to `superfluid-server`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShellResponse {
+    Windows { windows: Vec<WindowInfo> },
+    Bool { ok: bool },
+    Desktop { desktop: Option<u32> },
+    Text { text: String },
+    Error { message: String },
+}
+
 /// Control messages sent from server to client over the data channel (JSON text).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Action(ActionEnvelope),
-    Cancel { epoch: u64, reason: String },
+    Cancel {
+        epoch: u64,
+        reason: String,
+    },
+    /// Execute an OS shell query or armed action on the client machine.
+    ShellCall {
+        id: u64,
+        req: ShellRequest,
+    },
+}
+
+/// Explicit execution outcome reported by `superfluid-client` for every dispatched action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Executed { execution_ns: u64 },
+    Dropped { reason: String },
+    Failed { detail: String },
 }
 
 /// Control messages sent from client to server over the data channel (JSON text).
@@ -77,4 +133,23 @@ pub enum ClientMessage {
     },
     /// One-shot monotonic clock offset (`server_ns - client_ns`) estimated during signaling.
     ClockSync { server_minus_client_ns: i64 },
+    /// One-shot client OS profile & capabilities advertised immediately on connect.
+    ClientHello {
+        os_name: String,
+        shell_name: String,
+        armed_shell: bool,
+        os_profile_summary: String,
+        os_guidance: String,
+        launcher_shortcut: Vec<Action>,
+    },
+    /// Reply to a [`ServerMessage::ShellCall`] executed on the client machine.
+    ShellResult { id: u64, res: ShellResponse },
+    /// Explicit execution acknowledgement for a dispatched [`ActionEnvelope`].
+    ActionAck {
+        action_id: u64,
+        epoch: u64,
+        frame: u64,
+        dsl: String,
+        outcome: ActionOutcome,
+    },
 }

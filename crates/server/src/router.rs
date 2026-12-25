@@ -227,6 +227,60 @@ const PREDEFINED_ACTIONS: &[PredefinedAction] = &[
     },
 ];
 
+/// True for conversational meta-questions, greetings, or wait asides.
+pub fn is_meta_question_or_aside(prompt: &str) -> bool {
+    let norm = normalize_phrase(prompt);
+    let raw_words: Vec<&str> = norm.split_whitespace().collect();
+    if raw_words.is_empty() || raw_words.len() > 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < raw_words.len()
+        && matches!(
+            raw_words[i],
+            "hey" | "hi" | "hello" | "lo" | "bro" | "well" | "so" | "okay" | "ok" | "um" | "uh"
+        )
+    {
+        i += 1;
+    }
+    if i == raw_words.len() {
+        return true;
+    }
+    let core = &raw_words[i..];
+    let joined = core.join(" ");
+    if matches!(
+        joined.as_str(),
+        "what happened"
+            | "what just happened"
+            | "what is happening"
+            | "what is happening here"
+            | "what are you doing"
+            | "are you stuck"
+            | "can you see me"
+            | "can you hear me"
+            | "never mind"
+            | "nevermind"
+            | "let me think"
+            | "one second"
+            | "just a second"
+            | "give me a moment"
+            | "hold on"
+            | "hold on a second"
+            | "wait"
+            | "wait bro"
+            | "wait a second"
+            | "wait a second bro"
+            | "i ll wait"
+            | "i ll wait bro"
+    ) {
+        return true;
+    }
+    core.len() <= 6
+        && (joined.starts_with("why did you ")
+            || joined.starts_with("what did you ")
+            || joined.starts_with("what are you "))
+}
+
 /// Lowercase, strip punctuation, and collapse whitespace.
 pub fn normalize_phrase(raw: &str) -> String {
     let cleaned: String = raw
@@ -296,7 +350,7 @@ pub fn similarity(a: &str, b: &str) -> f32 {
 
 fn best_fast_action(norm: &str) -> Option<(&'static PredefinedAction, f32)> {
     let word_count = norm.split_whitespace().count();
-    if word_count == 0 || word_count > 3 {
+    if word_count == 0 || word_count > 4 {
         return None;
     }
     let mut best: Option<(&'static PredefinedAction, f32)> = None;
@@ -309,11 +363,56 @@ fn best_fast_action(norm: &str) -> Option<(&'static PredefinedAction, f32)> {
     best
 }
 
+/// Matches bare stop/cancel phrases without hijacking object-targeted commands.
 fn is_cancel(norm: &str) -> bool {
-    norm.split_whitespace().count() == 1
-        && CANCEL_ACTIONS
-            .iter()
-            .any(|p| similarity(norm, p) >= FAST_MATCH_THRESHOLD)
+    let ws: Vec<&str> = norm.split_whitespace().collect();
+    if ws.is_empty() || ws.len() > 8 {
+        return false;
+    }
+    if ws.len() == 1 {
+        return ws[0] == "nevermind"
+            || CANCEL_ACTIONS
+                .iter()
+                .any(|p| similarity(ws[0], p) >= FAST_MATCH_THRESHOLD);
+    }
+    let all_cancel_vocab = ws.iter().all(|&w| {
+        matches!(
+            w,
+            "stop"
+                | "cancel"
+                | "abort"
+                | "halt"
+                | "no"
+                | "don"
+                | "dont"
+                | "t"
+                | "do"
+                | "it"
+                | "that"
+                | "now"
+                | "right"
+                | "hey"
+                | "wait"
+                | "hold"
+                | "on"
+                | "please"
+                | "just"
+                | "never"
+                | "mind"
+                | "nevermind"
+                | "leave"
+                | "forget"
+        )
+    });
+    if !all_cancel_vocab {
+        return false;
+    }
+    ws.iter()
+        .any(|&w| matches!(w, "stop" | "cancel" | "abort" | "halt" | "nevermind"))
+        || (ws.contains(&"never") && ws.contains(&"mind"))
+        || ((ws.contains(&"don") || ws.contains(&"dont")) && ws.contains(&"do"))
+        || ((ws.contains(&"leave") || ws.contains(&"forget"))
+            && (ws.contains(&"it") || ws.contains(&"that")))
 }
 
 /// Route an explicit typed command (`POST /intent`).
@@ -442,6 +541,18 @@ mod tests {
             route_live_transcript("stop", true),
             RouteDecision::Cancel { .. }
         ));
+        assert!(matches!(
+            route_live_transcript("no no don't do it", true),
+            RouteDecision::Cancel { .. }
+        ));
+        assert!(matches!(
+            route_live_transcript("stop it", true),
+            RouteDecision::Cancel { .. }
+        ));
+        assert!(matches!(
+            route_live_transcript("stop this notebook from running", true),
+            RouteDecision::AgentTurn { .. }
+        ));
         // Idle single-word ambient grunt ignored locally.
         assert!(matches!(
             route_live_transcript("hmm", false),
@@ -460,5 +571,74 @@ mod tests {
             route_live_transcript("oh sorry linkedin", false),
             RouteDecision::AgentTurn { .. }
         ));
+    }
+
+    #[test]
+    #[ignore = "local scratch corpus stress benchmark"]
+    fn replay_voice_phrase_corpus() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scratch/voice_phrase_corpus.txt");
+        let text = std::fs::read_to_string(&path).expect("corpus file missing");
+        let mut stats: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        let mut fails = Vec::new();
+        for line in text.lines() {
+            let s = line.trim();
+            if s.is_empty() || s.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = s.splitn(3, '|').collect();
+            let (cat, exp, phrase) = (parts[0].trim(), parts[1].trim(), parts[2].trim());
+            if cat == "clause_stream" {
+                continue;
+            }
+            let ok = match cat {
+                "cancel_bare" => matches!(
+                    route_live_transcript(phrase, true),
+                    RouteDecision::Cancel { .. }
+                ),
+                "cancel_object" | "non_shortcut" => matches!(
+                    route_live_transcript(phrase, true),
+                    RouteDecision::AgentTurn { .. }
+                ),
+                "fast_shortcut" => matches!(
+                    route_live_transcript(phrase, true),
+                    RouteDecision::FastAction { .. }
+                ),
+                "meta_or_aside" => is_meta_question_or_aside(phrase),
+                "real_followup" => {
+                    !is_meta_question_or_aside(phrase)
+                        && matches!(
+                            route_live_transcript(phrase, true),
+                            RouteDecision::AgentTurn { .. }
+                        )
+                }
+                "idle_filler" => matches!(
+                    route_live_transcript(phrase, false),
+                    RouteDecision::Ignored { .. }
+                ),
+                _ => true,
+            };
+            let entry = stats.entry(cat.to_string()).or_insert((0, 0));
+            entry.1 += 1;
+            if ok {
+                entry.0 += 1;
+            } else {
+                let got = route_live_transcript(phrase, cat != "idle_filler");
+                fails.push(format!(
+                    "[{cat}] exp={exp} phrase={phrase:?} got={got:?} meta={}",
+                    is_meta_question_or_aside(phrase)
+                ));
+            }
+        }
+        for (cat, (p, t)) in &stats {
+            eprintln!(
+                "CORPUS {cat:16}: {p}/{t} ({:.1}%)",
+                100.0 * (*p as f64) / (*t as f64)
+            );
+        }
+        if !fails.is_empty() {
+            eprintln!("FAILURES ({}):\n{}", fails.len(), fails.join("\n"));
+            panic!("{} corpus failures", fails.len());
+        }
     }
 }

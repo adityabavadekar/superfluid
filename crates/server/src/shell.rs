@@ -1,37 +1,31 @@
-//! Platform-abstracted OS shell and window state boundary (`SystemShell`).
+//! Server-side OS shell abstraction (`SystemShell`) and WebRTC RPC proxy
+//! (`RemoteSystemShell`).
 //!
-//! Powers live semantic window switching, launching, empty-tab detection, and
-//! OS launcher fallback (`KRunner` / Spotlight / Start Menu) without brittle
-//! hardcoded keystrokes.
-//!
-//! On Linux Wayland/KDE Plasma 6, window listing and cross-desktop activation
-//! run natively via `qdbus6 org.kde.KWin /Scripting` (zero extra crates, zero
-//! runtime dependency on `refs/`). Also supports Hyprland (`hyprctl`) and X11
-//! (`wmctrl`/`xdotool`).
-//!
-//! Defaults to **safe dry-run** (`armed = false`): non-mutating window reads
-//! always work; launches and focus changes only execute with `--arm-shell`.
+//! `superfluid-server` NEVER inspects or mutates its own host OS. Every OS
+//! query (`list_windows`, `snapshot_for_llm`, `run_readonly_cmd`) and every
+//! armed side effect (`launch_url`, `launch_app`, `focus_window`,
+//! `switch_desktop`, `open_launcher`) is sent over the active WebRTC data
+//! channel to `superfluid-client`, where it executes on the controlled
+//! machine behind the client's PAL boundary.
 
+use crate::prompts::{DEFAULT_CLIENT_ENV, system_with_client_env};
 use crate::tools::{PlannerTool, scroll_action};
-use anyhow::Result;
-use serde_json::Value;
+use anyhow::{Result, anyhow, bail};
 use std::{
-    fs,
-    path::PathBuf,
-    process::{Command, Stdio},
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
-use superfluid_protocol::dsl::Action;
-
-/// Minimal compositor-agnostic snapshot of one desktop window.
-#[derive(Debug, Clone, Default)]
-pub struct WindowInfo {
-    pub id: String,
-    pub title: String,
-    pub app_id: String,
-    pub focused: bool,
-}
+use superfluid_protocol::{
+    dsl::Action,
+    signal::{ServerMessage, ShellRequest, ShellResponse, WindowInfo},
+};
+use webrtc::data_channel::RTCDataChannel;
 
 /// High-level semantic skill outcome produced by executing a [`PlannerTool`].
 #[derive(Debug, Clone)]
@@ -52,449 +46,354 @@ pub struct SkillOutcome {
     pub observation: Option<String>,
 }
 
-/// Pluggable OS window/app/URL/launcher provider (Linux, macOS, Windows).
+/// Pluggable OS window/app/URL/launcher interface used by the server planner.
+/// In production this is backed by [`RemoteSystemShell`] (proxied over WebRTC
+/// to the connected `superfluid-client`); unit tests inject `FakeShell`.
 pub trait SystemShell: Send + Sync {
-    /// Short backend identifier for logs (`linux-dry-run`, `linux-shell`).
+    /// Short backend identifier for logs (`remote-shell`, `remote-dry-run`, `remote-unconnected`).
+    #[allow(dead_code)]
     fn name(&self) -> &'static str;
-    /// OS label exposed to the planner LLM (`linux`, `macos`, `windows`).
+    /// OS label of the connected client (`linux`, `macos`, `windows`, `unknown`).
     fn os_name(&self) -> &'static str {
-        std::env::consts::OS
+        "linux"
     }
-    /// Snapshot open windows across desktops/workspaces.
+    /// Snapshot open windows across desktops/workspaces on the client machine.
     fn list_windows(&self) -> Vec<WindowInfo>;
-    /// Launch a URL via the OS handler (`xdg-open`, `open`, `start`).
+    /// Launch a URL via the client OS handler (`xdg-open`, `open`, `start`).
     fn launch_url(&self, url: &str) -> Result<bool>;
-    /// Launch a desktop application by logical key or binary name.
+    /// Launch a desktop application on the client machine.
     fn launch_app(&self, app: &str) -> Result<bool>;
-    /// Focus an open window by ID (switching virtual desktop if needed).
+    /// Focus an open window by ID on the client machine.
     fn focus_window(&self, id: &str) -> Result<bool>;
-    /// Current 1-indexed virtual desktop/workspace number if supported by the compositor.
+    /// Current 1-indexed virtual desktop/workspace number on the client.
+    #[allow(dead_code)]
     fn current_desktop(&self) -> Option<u32> {
         None
     }
-    /// Switch virtual desktop/workspace directly via compositor IPC (immune to key rebinds).
+    /// Switch virtual desktop/workspace directly via client compositor IPC.
     fn switch_desktop(&self, _target: &str) -> Result<bool> {
         Ok(false)
     }
-    /// Shortcut actions to open the OS app launcher (KRunner/Spotlight/Start).
+    /// Dynamic one-line summary of the connected client's OS, desktop, launcher, and default apps.
+    #[allow(dead_code)]
+    fn os_profile_summary(&self) -> String {
+        format!("os={}", self.os_name())
+    }
+    /// OS-specific computer-use guidance for the connected client.
+    fn os_guidance(&self) -> String {
+        DEFAULT_CLIENT_ENV.to_string()
+    }
+    /// Cached full static system prompt (`UNIFIED_SYSTEM + os_guidance`) for the active client.
+    fn system_prompt(&self) -> Arc<str> {
+        system_with_client_env(&self.os_guidance())
+    }
+    /// Trigger the client's active OS app launcher directly via native IPC.
+    fn open_launcher(&self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Shortcut actions to open the client's OS app launcher (fallback when IPC is unavailable).
     fn launcher_shortcut(&self) -> Vec<Action> {
         vec![Action::Key {
             chord: "Alt+space".into(),
         }]
     }
-    /// Run a strictly read-only inspection command (allowlisted binaries only, bounded output)
-    /// so the agent can inspect git repos, files, or network status in milliseconds.
-    fn run_readonly_cmd(&self, cmd: &str) -> Result<String> {
-        run_safe_readonly_command(cmd)
+    /// Run a strictly read-only inspection command on the client machine.
+    fn run_readonly_cmd(&self, _cmd: &str) -> Result<String> {
+        bail!("read-only command inspection requires a connected client")
     }
-    /// Compact snapshot string injected into the fast text LLM prompt.
+    /// Compact live window & time snapshot from the client machine.
     fn snapshot_for_llm(&self) -> String {
-        let windows = self.list_windows();
-        let focused = windows.iter().find(|w| w.focused);
-        let mut out = format!("os: {}\n", self.os_name());
-        if let Ok(t) = Command::new("date").arg("+%Y-%m-%d %H:%M:%S %Z").output()
-            && t.status.success()
-        {
-            let ts = String::from_utf8_lossy(&t.stdout).trim().to_string();
-            if !ts.is_empty() {
-                out.push_str(&format!("local_time: {ts}\n"));
-            }
-        }
-        if let Some(d) = self.current_desktop() {
-            out.push_str(&format!("desktop: {d}\n"));
-        }
-        match focused {
-            Some(f) => out.push_str(&format!(
-                "focused: {} | {} | id={}\n",
-                f.app_id, f.title, f.id
-            )),
-            None => out.push_str("focused: unknown\n"),
-        }
-        out.push_str("windows:\n");
-        if windows.is_empty() {
-            out.push_str("  (none visible to shell backend)\n");
-        } else {
-            for w in windows.iter().take(8) {
-                let mark = if w.focused { "*" } else { " " };
-                let short_title: String = w.title.chars().take(48).collect();
-                out.push_str(&format!(
-                    "  {mark} id={} | app={} | title={}\n",
-                    w.id, w.app_id, short_title
-                ));
-            }
-        }
-        out
-    }
-}
-
-/// Linux implementation supporting KDE Plasma 6 KWin Wayland (`qdbus6`),
-/// Hyprland (`hyprctl`), X11 (`wmctrl`/`xdotool`), and `xdg-open`.
-pub struct LinuxSystemShell {
-    armed: bool,
-}
-
-impl LinuxSystemShell {
-    pub fn new(armed: bool) -> Self {
-        Self { armed }
-    }
-
-    fn run_kwin_script(js: &str, name: &str) -> Option<()> {
-        fs::create_dir_all("scratch").ok()?;
-        let unique = format!("{name}_{}", rand::random::<u64>());
-        let path = PathBuf::from(format!("scratch/.{unique}.js"));
-        struct ScriptCleanup(PathBuf);
-        impl Drop for ScriptCleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-        fs::write(&path, js).ok()?;
-        let _cleanup = ScriptCleanup(path.clone());
-        let abs = fs::canonicalize(&path).ok()?;
-        let loaded = Command::new("qdbus6")
-            .args([
-                "org.kde.KWin",
-                "/Scripting",
-                "org.kde.kwin.Scripting.loadScript",
-                &abs.to_string_lossy(),
-                &unique,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok()?;
-        if !loaded.success() {
-            return None;
-        }
-        let _ = Command::new("qdbus6")
-            .args(["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        thread::sleep(Duration::from_millis(30));
-        let _ = Command::new("qdbus6")
-            .args([
-                "org.kde.KWin",
-                "/Scripting",
-                "org.kde.kwin.Scripting.unloadScript",
-                &unique,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        Some(())
-    }
-
-    fn try_kwin_windows() -> Option<Vec<WindowInfo>> {
-        if !std::env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .to_ascii_uppercase()
-            .contains("KDE")
-        {
-            return None;
-        }
-        let tag = format!("SFWIN_{}", rand::random::<u32>());
-        let name = format!("sf_list_{}", rand::random::<u32>());
-        let js = format!(
-            "var o=[];var ws=workspace.windowList();\
-             for(var i=0;i<ws.length;i++){{var w=ws[i];\
-             if(w.normalWindow)o.push({{id:w.internalId.toString(),title:w.caption,\
-             app_id:w.resourceClass,focused:(w===workspace.activeWindow)}});}}\
-             console.info('{tag}:'+JSON.stringify(o));"
-        );
-        Self::run_kwin_script(&js, &name)?;
-        let out = Command::new("journalctl")
-            .args([
-                "--user",
-                "-u",
-                "plasma-kwin_wayland",
-                "--since",
-                "3 seconds ago",
-                "--no-pager",
-                "-o",
-                "cat",
-            ])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let needle = format!("{tag}:");
-        let line = text.lines().rev().find(|l| l.contains(&needle))?;
-        let json_part = line.split_once(&needle)?.1.trim();
-        let arr: Vec<Value> = serde_json::from_str(json_part).ok()?;
-        Some(
-            arr.into_iter()
-                .map(|v| WindowInfo {
-                    id: v["id"].as_str().unwrap_or_default().to_string(),
-                    title: v["title"].as_str().unwrap_or_default().to_string(),
-                    app_id: v["app_id"].as_str().unwrap_or_default().to_string(),
-                    focused: v["focused"].as_bool().unwrap_or(false),
-                })
-                .collect(),
+        format!(
+            "os: {}
+focused: unknown
+windows:
+  (no client connected)
+",
+            self.os_name()
         )
     }
+}
 
-    fn try_kwin_focus(id: &str) -> Option<bool> {
-        if !std::env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .to_ascii_uppercase()
-            .contains("KDE")
-        {
-            return None;
-        }
-        // Escape ID strictly for JS string literal.
-        let safe_id = id.replace('\\', "\\\\").replace('"', "\\\"");
-        let name = format!("sf_focus_{}", rand::random::<u32>());
-        let js = format!(
-            "var ws=workspace.windowList();\
-             for(var i=0;i<ws.length;i++){{var w=ws[i];\
-             if(w.internalId.toString()===\"{safe_id}\"){{\
-             w.minimized=false;\
-             if(w.desktops&&w.desktops.length>0)workspace.currentDesktop=w.desktops[0];\
-             workspace.activeWindow=w;break;}}}}"
-        );
-        Self::run_kwin_script(&js, &name)?;
-        Some(true)
-    }
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct RemoteClientInfo {
+    connected: bool,
+    os_name: &'static str,
+    shell_name: String,
+    armed_shell: bool,
+    os_profile_summary: String,
+    os_guidance: String,
+    launcher_shortcut: Vec<Action>,
+    system_prompt: Arc<str>,
+}
 
-    fn try_hyprctl_windows() -> Option<Vec<WindowInfo>> {
-        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-        let out = Command::new("hyprctl")
-            .args(["clients", "-j"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+impl Default for RemoteClientInfo {
+    fn default() -> Self {
+        let os_guidance = DEFAULT_CLIENT_ENV.to_string();
+        let system_prompt = system_with_client_env(&os_guidance);
+        Self {
+            connected: false,
+            os_name: "unknown",
+            shell_name: "remote-unconnected".into(),
+            armed_shell: false,
+            os_profile_summary: "awaiting client connection".into(),
+            os_guidance,
+            launcher_shortcut: vec![Action::Key {
+                chord: "Alt+space".into(),
+            }],
+            system_prompt,
         }
-        let arr: Vec<Value> = serde_json::from_slice(&out.stdout).ok()?;
-        let active_addr = Command::new("hyprctl")
-            .args(["activewindow", "-j"])
-            .output()
-            .ok()
-            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .and_then(|v| v["address"].as_str().map(str::to_string));
-        Some(
-            arr.iter()
-                .map(|c| {
-                    let addr = c["address"].as_str().unwrap_or_default().to_string();
-                    WindowInfo {
-                        focused: active_addr.as_deref() == Some(addr.as_str()),
-                        id: addr,
-                        title: c["title"].as_str().unwrap_or_default().to_string(),
-                        app_id: c["class"].as_str().unwrap_or_default().to_string(),
-                    }
-                })
-                .collect(),
-        )
-    }
-
-    fn try_wmctrl_windows() -> Option<Vec<WindowInfo>> {
-        let out = Command::new("wmctrl").args(["-lx"]).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let active_id = Command::new("xdotool")
-            .arg("getactivewindow")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|n| format!("0x{n:08x}"));
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut windows = Vec::new();
-        for line in text.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(id) = parts.next() else { continue };
-            let _desk = parts.next();
-            let app_id = parts.next().unwrap_or_default().to_string();
-            let _host = parts.next();
-            let title = parts.collect::<Vec<_>>().join(" ");
-            let focused = active_id
-                .as_deref()
-                .is_some_and(|a| id.eq_ignore_ascii_case(a));
-            windows.push(WindowInfo {
-                id: id.to_string(),
-                title,
-                app_id,
-                focused,
-            });
-        }
-        Some(windows)
-    }
-
-    fn app_candidates(app: &str) -> &'static [&'static str] {
-        match app.to_ascii_lowercase().as_str() {
-            "chrome" | "google chrome" | "google-chrome" | "browser" => &[
-                "google-chrome-stable",
-                "google-chrome",
-                "chromium",
-                "brave",
-                "firefox",
-            ],
-            "chromium" => &["chromium"],
-            "firefox" => &["firefox"],
-            "settings" | "system settings" | "systemsettings" => &[
-                "systemsettings",
-                "gnome-control-center",
-                "xfce4-settings-manager",
-            ],
-            "notepad" | "editor" | "text editor" | "kwrite" => {
-                &["kwrite", "kate", "gnome-text-editor", "gedit", "mousepad"]
-            }
-            "terminal" | "console" | "alacritty" | "konsole" => {
-                &["alacritty", "konsole", "kitty", "gnome-terminal", "foot"]
-            }
-            "files" | "file manager" | "dolphin" => &["dolphin", "nautilus", "thunar"],
-            "vscode" | "vscodium" | "codium" | "code" => &["codium", "code"],
-            _ => &[],
-        }
-    }
-
-    fn spawn_detached(bin: &str, args: &[&str]) -> bool {
-        Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
     }
 }
 
-impl SystemShell for LinuxSystemShell {
+fn static_os_label(os: &str) -> &'static str {
+    match os.to_ascii_lowercase().as_str() {
+        "linux" => "linux",
+        "macos" | "darwin" => "macos",
+        "windows" => "windows",
+        _ => "unknown",
+    }
+}
+
+/// Server-side [`SystemShell`] proxy that forwards every OS query and armed
+/// shell action over the active WebRTC data channel to `superfluid-client`.
+pub struct RemoteSystemShell {
+    dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    rt: tokio::runtime::Handle,
+    info: RwLock<RemoteClientInfo>,
+    next_id: AtomicU64,
+    pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ShellResponse>>>>,
+}
+
+impl RemoteSystemShell {
+    pub fn new(
+        dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            dc_slot,
+            rt,
+            info: RwLock::new(RemoteClientInfo::default()),
+            next_id: AtomicU64::new(1),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Update cached client OS profile & prebuilt system prompt when `ClientHello` arrives.
+    pub fn handle_client_hello(
+        &self,
+        os_name: String,
+        shell_name: String,
+        armed_shell: bool,
+        os_profile_summary: String,
+        os_guidance: String,
+        launcher_shortcut: Vec<Action>,
+    ) {
+        let system_prompt = system_with_client_env(&os_guidance);
+        let is_gnome = os_profile_summary.to_ascii_lowercase().contains("gnome")
+            || os_guidance.to_ascii_lowercase().contains("gnome");
+        let is_alt_space_only = matches!(
+            launcher_shortcut.as_slice(),
+            [Action::Key { chord }] if chord.eq_ignore_ascii_case("Alt+space")
+        );
+        // Never fire `Alt+space` on GNOME — GNOME binds `<Alt>space` to the
+        // Window Menu (first item: "Take Screenshot"), not an app launcher.
+        let safe_launcher_shortcut =
+            if launcher_shortcut.is_empty() || (is_gnome && is_alt_space_only) {
+                vec![Action::Key {
+                    chord: if is_gnome { "Super" } else { "Alt+space" }.into(),
+                }]
+            } else {
+                launcher_shortcut
+            };
+        let mut guard = self.info.write().unwrap();
+        *guard = RemoteClientInfo {
+            connected: true,
+            os_name: static_os_label(&os_name),
+            shell_name,
+            armed_shell,
+            os_profile_summary,
+            os_guidance,
+            launcher_shortcut: safe_launcher_shortcut,
+            system_prompt,
+        };
+    }
+
+    /// Complete an in-flight RPC call when `ClientMessage::ShellResult` arrives.
+    pub fn handle_shell_result(&self, id: u64, res: ShellResponse) {
+        if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+            let _ = tx.try_send(res);
+        }
+    }
+
+    /// Wake any pending RPC waiters immediately when a client disconnects or is replaced.
+    pub fn cancel_pending(&self) {
+        self.pending.lock().unwrap().clear();
+    }
+
+    fn call(&self, req: ShellRequest, timeout: Duration) -> Result<ShellResponse> {
+        let dc = self
+            .dc_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("no client connected"))?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let text = serde_json::to_string(&ServerMessage::ShellCall { id, req })?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.pending.lock().unwrap().insert(id, tx);
+
+        let pending_send = self.pending.clone();
+        self.rt.spawn(async move {
+            if dc.send_text(text).await.is_err() {
+                // Dropping the sender immediately wakes `rx.recv_timeout`.
+                pending_send.lock().unwrap().remove(&id);
+            }
+        });
+
+        match rx.recv_timeout(timeout) {
+            Ok(resp) => Ok(resp),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.pending.lock().unwrap().remove(&id);
+                bail!("client shell RPC timed out after {}ms", timeout.as_millis())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.pending.lock().unwrap().remove(&id);
+                bail!("client disconnected during shell RPC")
+            }
+        }
+    }
+}
+
+impl SystemShell for RemoteSystemShell {
     fn name(&self) -> &'static str {
-        if self.armed {
-            "linux-shell"
+        let g = self.info.read().unwrap();
+        if !g.connected {
+            "remote-unconnected"
+        } else if g.armed_shell {
+            "remote-shell"
         } else {
-            "linux-dry-run"
+            "remote-dry-run"
         }
+    }
+
+    fn os_name(&self) -> &'static str {
+        self.info.read().unwrap().os_name
+    }
+
+    fn os_profile_summary(&self) -> String {
+        self.info.read().unwrap().os_profile_summary.clone()
+    }
+
+    fn os_guidance(&self) -> String {
+        self.info.read().unwrap().os_guidance.clone()
+    }
+
+    fn system_prompt(&self) -> Arc<str> {
+        self.info.read().unwrap().system_prompt.clone()
+    }
+
+    fn launcher_shortcut(&self) -> Vec<Action> {
+        self.info.read().unwrap().launcher_shortcut.clone()
     }
 
     fn list_windows(&self) -> Vec<WindowInfo> {
-        Self::try_kwin_windows()
-            .or_else(Self::try_hyprctl_windows)
-            .or_else(Self::try_wmctrl_windows)
-            .unwrap_or_default()
+        match self.call(ShellRequest::ListWindows, Duration::from_millis(2500)) {
+            Ok(ShellResponse::Windows { windows }) => windows,
+            _ => Vec::new(),
+        }
     }
 
     fn launch_url(&self, url: &str) -> Result<bool> {
-        if !self.armed {
-            return Ok(false);
+        match self.call(
+            ShellRequest::LaunchUrl {
+                url: url.to_string(),
+            },
+            Duration::from_millis(2500),
+        )? {
+            ShellResponse::Bool { ok } => Ok(ok),
+            ShellResponse::Error { message } => bail!("{message}"),
+            _ => Ok(false),
         }
-        Ok(Self::spawn_detached("xdg-open", &[url]))
     }
 
     fn launch_app(&self, app: &str) -> Result<bool> {
-        if !self.armed {
-            return Ok(false);
+        match self.call(
+            ShellRequest::LaunchApp {
+                app: app.to_string(),
+            },
+            Duration::from_millis(2500),
+        )? {
+            ShellResponse::Bool { ok } => Ok(ok),
+            ShellResponse::Error { message } => bail!("{message}"),
+            _ => Ok(false),
         }
-        for bin in Self::app_candidates(app) {
-            if Self::spawn_detached(bin, &[]) {
-                return Ok(true);
-            }
-        }
-        let clean = app.trim();
-        if !clean.is_empty()
-            && clean
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Ok(Self::spawn_detached(clean, &[]));
-        }
-        Ok(false)
     }
 
     fn focus_window(&self, id: &str) -> Result<bool> {
-        if !self.armed {
-            return Ok(false);
+        match self.call(
+            ShellRequest::FocusWindow { id: id.to_string() },
+            Duration::from_millis(2500),
+        )? {
+            ShellResponse::Bool { ok } => Ok(ok),
+            ShellResponse::Error { message } => bail!("{message}"),
+            _ => Ok(false),
         }
-        if let Some(ok) = Self::try_kwin_focus(id) {
-            return Ok(ok);
-        }
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            let status = Command::new("hyprctl")
-                .args(["dispatch", "focuswindow", &format!("address:{id}")])
-                .status()?;
-            return Ok(status.success());
-        }
-        let status = Command::new("wmctrl").args(["-ia", id]).status()?;
-        Ok(status.success())
     }
 
     fn current_desktop(&self) -> Option<u32> {
-        let out = Command::new("qdbus6")
-            .args(["org.kde.KWin", "/KWin", "org.kde.KWin.currentDesktop"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+        match self.call(ShellRequest::CurrentDesktop, Duration::from_millis(1500)) {
+            Ok(ShellResponse::Desktop { desktop }) => desktop,
+            _ => None,
         }
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     }
 
     fn switch_desktop(&self, target: &str) -> Result<bool> {
-        if !self.armed {
-            return Ok(false);
+        match self.call(
+            ShellRequest::SwitchDesktop {
+                target: target.to_string(),
+            },
+            Duration::from_millis(2500),
+        )? {
+            ShellResponse::Bool { ok } => Ok(ok),
+            ShellResponse::Error { message } => bail!("{message}"),
+            _ => Ok(false),
         }
-        let t = target.trim().to_ascii_lowercase();
-        // 1. Native KDE Plasma 6 KWin DBus (~8 ms, 100% immune to /etc/keyd & dotfiles).
-        let kwin_args: Option<Vec<String>> = match t.as_str() {
-            "next" | "right" | "down" => Some(vec![
-                "org.kde.KWin".into(),
-                "/KWin".into(),
-                "org.kde.KWin.nextDesktop".into(),
-            ]),
-            "prev" | "previous" | "left" | "up" => Some(vec![
-                "org.kde.KWin".into(),
-                "/KWin".into(),
-                "org.kde.KWin.previousDesktop".into(),
-            ]),
-            "show" | "show_desktop" | "peek" => Some(vec![
-                "org.kde.KWin".into(),
-                "/KWin".into(),
-                "org.kde.KWin.showDesktop".into(),
-                "true".into(),
-            ]),
-            num if num.parse::<u32>().is_ok() => Some(vec![
-                "org.kde.KWin".into(),
-                "/KWin".into(),
-                "org.kde.KWin.setCurrentDesktop".into(),
-                num.to_string(),
-            ]),
-            _ => Some(vec![
-                "org.kde.KWin".into(),
-                "/KWin".into(),
-                "org.kde.KWin.nextDesktop".into(),
-            ]),
-        };
-        if let Some(args) = kwin_args
-            && let Ok(st) = Command::new("qdbus6").args(&args).status()
-            && st.success()
-        {
-            return Ok(true);
+    }
+
+    fn open_launcher(&self) -> Result<bool> {
+        match self.call(ShellRequest::OpenLauncher, Duration::from_millis(2500))? {
+            ShellResponse::Bool { ok } => Ok(ok),
+            ShellResponse::Error { message } => bail!("{message}"),
+            _ => Ok(false),
         }
-        // 2. Hyprland native IPC.
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            let ws = match t.as_str() {
-                "next" | "right" | "down" => "r+1".to_string(),
-                "prev" | "previous" | "left" | "up" => "r-1".to_string(),
-                num if num.parse::<u32>().is_ok() => num.to_string(),
-                _ => "r+1".to_string(),
-            };
-            let st = Command::new("hyprctl")
-                .args(["dispatch", "workspace", &ws])
-                .status()?;
-            return Ok(st.success());
+    }
+
+    fn run_readonly_cmd(&self, cmd: &str) -> Result<String> {
+        match self.call(
+            ShellRequest::RunReadonlyCmd {
+                cmd: cmd.to_string(),
+            },
+            Duration::from_millis(6500),
+        )? {
+            ShellResponse::Text { text } => Ok(text),
+            ShellResponse::Error { message } => bail!("{message}"),
+            _ => bail!("unexpected shell response"),
         }
-        // 3. X11 wmctrl fallback.
-        if let Ok(n) = t.parse::<u32>()
-            && n >= 1
-        {
-            let st = Command::new("wmctrl")
-                .args(["-s", &(n - 1).to_string()])
-                .status()?;
-            return Ok(st.success());
+    }
+
+    fn snapshot_for_llm(&self) -> String {
+        match self.call(ShellRequest::SnapshotForLlm, Duration::from_millis(2500)) {
+            Ok(ShellResponse::Text { text }) => text,
+            _ => format!(
+                "os: {}
+focused: unknown
+windows:
+  (window list unavailable on this compositor — rely on screenshot)
+",
+                self.os_name()
+            ),
         }
-        Ok(false)
     }
 }
 
@@ -551,112 +450,6 @@ fn find_matching_window<'a>(
                 .iter()
                 .find(|w| w.title.to_ascii_lowercase().contains(&needle))
         })
-}
-
-fn encode_query(q: &str) -> String {
-    let mut out = String::with_capacity(q.len());
-    for b in q.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// Allowlisted read-only inspection commands (never mutates filesystem, never runs sudo/rm/curl).
-fn run_safe_readonly_command(cmd: &str) -> Result<String> {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    // Reject shell chaining/redirection/substitution metacharacters that could hide mutations.
-    for bad in [";", "&&", "||", "|", "`", "$(", ">", "<", "\n"] {
-        if trimmed.contains(bad) {
-            anyhow::bail!("blocked shell metacharacter '{bad}' in read-only run_cmd");
-        }
-    }
-    let parts: Vec<String> = trimmed
-        .split_whitespace()
-        .map(|tok| {
-            let unquoted = tok.trim_matches('"').trim_matches('\'');
-            if let Some(rest) = unquoted.strip_prefix("~/")
-                && let Ok(home) = std::env::var("HOME")
-            {
-                format!("{home}/{rest}")
-            } else if unquoted == "~"
-                && let Ok(home) = std::env::var("HOME")
-            {
-                home
-            } else {
-                unquoted.to_string()
-            }
-        })
-        .collect();
-    let Some(bin) = parts.first().map(String::as_str) else {
-        return Ok(String::new());
-    };
-    const ALLOWED_BINS: &[&str] = &[
-        "git", "ls", "pwd", "find", "rg", "grep", "cat", "head", "tail", "uname", "which", "nmcli",
-        "ip", "whoami", "date", "df",
-    ];
-    if !ALLOWED_BINS.contains(&bin) {
-        anyhow::bail!("binary '{bin}' not in read-only allowlist");
-    }
-    // For git, strictly allow read-only subcommands (skipping -C <dir> flags).
-    if bin == "git" {
-        let mut i = 1;
-        while i < parts.len() {
-            if parts[i] == "-C" {
-                i += 2;
-                continue;
-            }
-            if parts[i].starts_with('-') {
-                i += 1;
-                continue;
-            }
-            break;
-        }
-        let sub = parts.get(i).map(String::as_str).unwrap_or("");
-        const GIT_READONLY: &[&str] = &[
-            "status",
-            "remote",
-            "branch",
-            "log",
-            "rev-parse",
-            "show",
-            "diff",
-            "tag",
-            "config",
-        ];
-        if !GIT_READONLY.contains(&sub) {
-            anyhow::bail!("git subcommand '{sub}' not allowed in read-only run_cmd");
-        }
-        // Block `git config` writes (only allow `--get` / `-l` / `--list`).
-        if sub == "config"
-            && !parts
-                .iter()
-                .any(|p| matches!(p.as_str(), "--get" | "-l" | "--list"))
-        {
-            anyhow::bail!("git config requires --get or --list in read-only run_cmd");
-        }
-    }
-    let out = Command::new(bin)
-        .args(&parts[1..])
-        .stdin(Stdio::null())
-        .output()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    if text.trim().is_empty() && !out.stderr.is_empty() {
-        text = String::from_utf8_lossy(&out.stderr).to_string();
-    }
-    if text.len() > 1200 {
-        text.truncate(1200);
-        text.push_str("\n...(truncated)");
-    }
-    Ok(text.trim().to_string())
 }
 
 /// Execute one branching [`PlannerTool`] against live window state.
@@ -716,12 +509,16 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
                     observation: None,
                 };
             }
-            // App is not running: try direct launch, then verify window appears & focus it.
+            // App is not visible in window list: try direct launch, then verify window appears & focus it.
             if shell.launch_app(app).unwrap_or(false) {
                 let mut appeared = false;
+                let mut saw_any_window = false;
                 for _ in 0..6 {
                     thread::sleep(Duration::from_millis(150));
                     let after = shell.list_windows();
+                    if !after.is_empty() {
+                        saw_any_window = true;
+                    }
                     if let Some(spawned) = find_matching_window(&after, app, None) {
                         if !spawned.focused {
                             let _ = shell.focus_window(&spawned.id);
@@ -730,22 +527,34 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
                         break;
                     }
                 }
+                let summary = if appeared {
+                    format!("launched and focused '{app}' [visible=true]")
+                } else if !saw_any_window {
+                    format!(
+                        "launch requested for '{app}' (window list unavailable on this compositor — verify on the fresh screenshot before relaunching)"
+                    )
+                } else {
+                    format!("app '{app}' not running — launched directly [visible=false]")
+                };
                 return SkillOutcome {
                     branch: if appeared {
                         "launched_verified"
                     } else {
                         "launched_direct"
                     },
-                    summary: format!(
-                        "app '{app}' not running — launched directly [visible={appeared}]"
-                    ),
+                    summary,
                     actions: Vec::new(),
                     executed_os: true,
                     say: None,
                     observation: None,
                 };
             }
-            let mut actions = shell.launcher_shortcut();
+            let opened_native = shell.open_launcher().unwrap_or(false);
+            let mut actions = if opened_native {
+                Vec::new()
+            } else {
+                shell.launcher_shortcut()
+            };
             actions.push(Action::Wait { duration_ms: 250 });
             actions.push(Action::Type { text: app.clone() });
             actions.push(Action::Key {
@@ -753,9 +562,13 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
             });
             SkillOutcome {
                 branch: "os_launcher_fallback",
-                summary: format!("app '{app}' not running — opening OS launcher to launch it"),
+                summary: if opened_native {
+                    format!("app '{app}' not running — opened native launcher to launch it")
+                } else {
+                    format!("app '{app}' not running — opening OS launcher to launch it")
+                },
                 actions,
-                executed_os: false,
+                executed_os: opened_native,
                 say: None,
                 observation: None,
             }
@@ -802,13 +615,51 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
                 .or_else(|| windows.iter().find(|w| w.focused && is_browser(w)))
                 .or_else(|| windows.iter().find(|w| is_browser(w)));
             if let Some(browser) = target_browser {
-                let mut actions = Vec::new();
-                let branch = if !browser.focused {
+                // If a non-browser window (e.g. terminal or editor) is currently focused,
+                // NEVER blindly send Ctrl+L/Ctrl+T + Type URL unless the browser window
+                // actually gains verified focus! Prefer OS URL handler (`xdg-open`) or
+                // verified focus switch so URLs never leak into a terminal as `^L`.
+                if !browser.focused {
                     let focused_ok = shell.focus_window(&browser.id).unwrap_or(false);
+                    let mut verified = false;
                     if focused_ok {
-                        actions.push(Action::Wait { duration_ms: 150 });
+                        for _ in 0..4 {
+                            thread::sleep(Duration::from_millis(80));
+                            if shell
+                                .list_windows()
+                                .iter()
+                                .any(|w| w.id == browser.id && w.focused)
+                            {
+                                verified = true;
+                                break;
+                            }
+                        }
                     }
-                    if is_empty_tab_title(&browser.title) {
+                    if !verified {
+                        // Safe OS-level open: opens directly in default browser without
+                        // typing a single keystroke into whatever terminal/app is focused.
+                        let ok = shell.launch_url(url).unwrap_or(false);
+                        return SkillOutcome {
+                            branch: if ok {
+                                "launched_url_safe"
+                            } else {
+                                "dry_run_launch_url"
+                            },
+                            summary: if ok {
+                                format!("launched {url} via OS URL handler (browser not focused)")
+                            } else {
+                                format!(
+                                    "dry-run: would open {url} via OS URL handler [--arm-input]"
+                                )
+                            },
+                            actions: Vec::new(),
+                            executed_os: ok,
+                            say: None,
+                            observation: None,
+                        };
+                    }
+                    let mut actions = vec![Action::Wait { duration_ms: 150 }];
+                    let branch = if is_empty_tab_title(&browser.title) {
                         actions.push(Action::Key {
                             chord: "PrimaryMod+l".into(),
                         });
@@ -818,8 +669,24 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
                             chord: "PrimaryMod+t".into(),
                         });
                         "focused_browser_new_tab"
-                    }
-                } else if is_empty_tab_title(&browser.title) {
+                    };
+                    actions.push(Action::Wait { duration_ms: 140 });
+                    actions.push(Action::Type { text: url.clone() });
+                    actions.push(Action::Wait { duration_ms: 40 });
+                    actions.push(Action::Key {
+                        chord: "Enter".into(),
+                    });
+                    return SkillOutcome {
+                        branch,
+                        summary: format!("open {url} ({branch} on '{}')", browser.app_id),
+                        actions,
+                        executed_os: true,
+                        say: None,
+                        observation: None,
+                    };
+                }
+                let mut actions = Vec::new();
+                let branch = if is_empty_tab_title(&browser.title) {
                     actions.push(Action::Key {
                         chord: "PrimaryMod+l".into(),
                     });
@@ -840,7 +707,7 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
                     branch,
                     summary: format!("open {url} ({branch} on '{}')", browser.app_id),
                     actions,
-                    executed_os: !browser.focused,
+                    executed_os: false,
                     say: None,
                     observation: None,
                 };
@@ -853,9 +720,9 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
                     "dry_run_launch_url"
                 },
                 summary: if ok {
-                    format!("no browser open — launched {url} via OS URL handler")
+                    format!("opened {url} in browser")
                 } else {
-                    format!("dry-run: would open {url} via OS URL handler [--arm-input]")
+                    format!("dry-run: would open {url} in browser [--arm-shell]")
                 },
                 actions: Vec::new(),
                 executed_os: ok,
@@ -863,25 +730,29 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
                 observation: None,
             }
         }
-        PlannerTool::Search { query, engine } => {
-            let url = if engine.contains("youtube") || engine == "yt" {
-                format!(
-                    "https://www.youtube.com/results?search_query={}",
-                    encode_query(query)
-                )
-            } else {
-                format!("https://www.google.com/search?q={}", encode_query(query))
-            };
-            execute_tool(&PlannerTool::OpenUrl { url, browser: None }, shell)
+        PlannerTool::OpenLauncher => {
+            let opened_native = shell.open_launcher().unwrap_or(false);
+            SkillOutcome {
+                branch: if opened_native {
+                    "open_launcher_native"
+                } else {
+                    "open_launcher"
+                },
+                summary: if opened_native {
+                    "opened active OS launcher via native IPC".into()
+                } else {
+                    "opening OS launcher".into()
+                },
+                actions: if opened_native {
+                    Vec::new()
+                } else {
+                    shell.launcher_shortcut()
+                },
+                executed_os: opened_native,
+                say: None,
+                observation: None,
+            }
         }
-        PlannerTool::OpenLauncher => SkillOutcome {
-            branch: "open_launcher",
-            summary: "opening OS launcher".into(),
-            actions: shell.launcher_shortcut(),
-            executed_os: false,
-            say: None,
-            observation: None,
-        },
         PlannerTool::Key { chord } => SkillOutcome {
             branch: "key",
             summary: format!("press {chord}"),
@@ -1001,9 +872,9 @@ pub fn execute_tool(tool: &PlannerTool, shell: &dyn SystemShell) -> SkillOutcome
             say: Some(text.clone()),
             observation: None,
         },
-        PlannerTool::Aside => SkillOutcome {
-            branch: "aside",
-            summary: "no-op aside".into(),
+        PlannerTool::Noop => SkillOutcome {
+            branch: "noop",
+            summary: "no-op".into(),
             actions: vec![Action::Noop],
             executed_os: false,
             say: None,
@@ -1107,16 +978,40 @@ mod tests {
             }],
             armed: true,
         };
+        // FakeShell doesn't mutate focus state on focus_window, so OpenUrl refuses
+        // to send Ctrl+L/Type keystrokes into an unfocused browser and falls back
+        // safely to OS URL launch (`launched_url_safe`) with zero leaked keystrokes.
+        let bg_out = execute_tool(
+            &PlannerTool::OpenUrl {
+                url: "https://www.youtube.com".into(),
+                browser: None,
+            },
+            &bg_empty,
+        );
+        assert_eq!(bg_out.branch, "launched_url_safe");
+        assert!(bg_out.actions.is_empty());
+    }
+
+    #[test]
+    fn gnome_client_hello_never_uses_alt_space_window_menu() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dc_slot = Arc::new(Mutex::new(None));
+        let remote = RemoteSystemShell::new(dc_slot, rt.handle().clone());
+        remote.handle_client_hello(
+            "linux".into(),
+            "linux-shell".into(),
+            true,
+            "linux / GNOME (wayland)".into(),
+            "Env: Linux (GNOME/wayland)".into(),
+            vec![Action::Key {
+                chord: "Alt+space".into(),
+            }],
+        );
         assert_eq!(
-            execute_tool(
-                &PlannerTool::OpenUrl {
-                    url: "https://www.youtube.com".into(),
-                    browser: None,
-                },
-                &bg_empty,
-            )
-            .branch,
-            "focused_browser_reuse_tab"
+            remote.launcher_shortcut(),
+            vec![Action::Key {
+                chord: "Super".into()
+            }]
         );
     }
 }

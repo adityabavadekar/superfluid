@@ -20,6 +20,18 @@ pub const HOT_VISUAL_LIMIT: usize = 3;
 const EPISODIC_LIMIT: usize = 48;
 const ARCHIVE_LIMIT: usize = 256;
 const IMAGE_CACHE_LIMIT: usize = 128;
+const SESSION_HISTORY_LIMIT: usize = 32;
+
+/// One completed agent turn stored in the session episodic timeline so the
+/// agent can recall what happened 20+ minutes ago without raw-DSL poisoning.
+#[derive(Debug, Clone)]
+pub struct SessionTurn {
+    pub ts_ns: u64,
+    pub app: Option<String>,
+    pub goal: String,
+    pub outcome: String,
+    pub no_visual_change: bool,
+}
 
 /// One frame retained in hot visual memory.
 #[derive(Clone)]
@@ -61,9 +73,24 @@ pub trait MemoryStore: Send + Sync {
     fn episodic_summary(&self, max_entries: usize) -> String;
     /// On-demand local recall for unresolved long-horizon references.
     fn recall(&self, query: &str, limit: usize) -> Vec<EpisodeEntry>;
+    /// Record one completed user turn and its semantic outcome (never raw DSL).
+    fn record_turn_outcome(
+        &mut self,
+        _ts_ns: u64,
+        _app: Option<String>,
+        _goal: String,
+        _outcome: String,
+        _no_visual_change: bool,
+    ) {
+    }
+    /// Compact oldest->newest overview of completed session turns for cross-turn recall.
+    fn session_history(&self, _now_ns: u64, _max_entries: usize) -> String {
+        String::new()
+    }
 }
 
-/// Returns true when a user command likely references earlier off-screen context.
+/// Returns true when a user command likely references earlier off-screen context
+/// or past session activity.
 pub fn needs_recall(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     [
@@ -78,9 +105,48 @@ pub fn needs_recall(prompt: &str) -> bool {
         "same ",
         "back to",
         "what was",
+        "what did we",
+        "did we do",
+        "till now",
+        "so far",
+        "history",
+        "recap",
+        "summary",
+        "ago",
+        "last time",
+        "session",
+        "go back",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+/// Human-readable relative age (`"15s ago"`, `"18m ago"`, `"1h 5m ago"`).
+fn format_age_ns(now_ns: u64, ts_ns: u64) -> String {
+    let secs = now_ns.saturating_sub(ts_ns) / 1_000_000_000;
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h ago")
+        } else {
+            format!("{h}h {m}m ago")
+        }
+    }
+}
+
+fn truncate_clean(s: &str, max_chars: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn looks_sensitive(app: Option<&str>, text: &str) -> bool {
@@ -119,6 +185,7 @@ pub struct TieredMemory {
     hot: VecDeque<HotFrame>,
     episodic: VecDeque<EpisodeEntry>,
     archive: VecDeque<EpisodeEntry>,
+    session_turns: VecDeque<SessionTurn>,
     image_cache: HashMap<String, Bytes>,
     image_order: VecDeque<String>,
 }
@@ -135,6 +202,7 @@ impl TieredMemory {
             hot: VecDeque::with_capacity(HOT_VISUAL_LIMIT),
             episodic: VecDeque::with_capacity(EPISODIC_LIMIT),
             archive: VecDeque::with_capacity(ARCHIVE_LIMIT),
+            session_turns: VecDeque::with_capacity(SESSION_HISTORY_LIMIT),
             image_cache: HashMap::new(),
             image_order: VecDeque::with_capacity(IMAGE_CACHE_LIMIT),
         }
@@ -208,11 +276,75 @@ impl MemoryStore for TieredMemory {
     }
 
     fn episodic_summary(&self, max_entries: usize) -> String {
-        let skip = self.episodic.len().saturating_sub(max_entries);
+        // Exclude raw `action` DSL lines (`C 750 490`, etc.) so greedy decoding
+        // never parrots prior failed click coordinates on the next turn.
+        let filtered: Vec<&EpisodeEntry> = self
+            .episodic
+            .iter()
+            .filter(|e| e.kind != "action")
+            .collect();
+        let skip = filtered.len().saturating_sub(max_entries);
         let mut lines = Vec::new();
-        for e in self.episodic.iter().skip(skip) {
+        for e in filtered.into_iter().skip(skip) {
             let app = e.app.as_deref().unwrap_or("-");
             lines.push(format!("[f#{} {} {}] {}", e.frame, app, e.kind, e.text));
+        }
+        lines.join("\n")
+    }
+
+    fn record_turn_outcome(
+        &mut self,
+        ts_ns: u64,
+        app: Option<String>,
+        goal: String,
+        outcome: String,
+        no_visual_change: bool,
+    ) {
+        let g = truncate_clean(&goal, 110);
+        let o = truncate_clean(&outcome, 160);
+        if g.is_empty() || o.is_empty() {
+            return;
+        }
+        if looks_sensitive(app.as_deref(), &g) || looks_sensitive(app.as_deref(), &o) {
+            return;
+        }
+        if self.session_turns.len() == SESSION_HISTORY_LIMIT {
+            self.session_turns.pop_front();
+        }
+        self.session_turns.push_back(SessionTurn {
+            ts_ns,
+            app: app.clone(),
+            goal: g.clone(),
+            outcome: o.clone(),
+            no_visual_change,
+        });
+        // Also archive the semantic turn summary so keyword recall finds past tasks.
+        self.record_episode(ts_ns, 0, app, "turn", format!("\"{g}\" -> {o}"));
+    }
+
+    fn session_history(&self, now_ns: u64, max_entries: usize) -> String {
+        if self.session_turns.is_empty() || max_entries == 0 {
+            return String::new();
+        }
+        let skip = self.session_turns.len().saturating_sub(max_entries);
+        let mut lines = Vec::new();
+        for t in self.session_turns.iter().skip(skip) {
+            let age = format_age_ns(now_ns, t.ts_ns);
+            let app_tag = t
+                .app
+                .as_deref()
+                .filter(|a| !a.is_empty() && *a != "unknown")
+                .map(|a| format!(" [{a}]"))
+                .unwrap_or_default();
+            let flag = if t.no_visual_change {
+                " [NO visual change — do NOT repeat same target]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "- {age}{app_tag}: \"{}\" -> {}{flag}",
+                t.goal, t.outcome
+            ));
         }
         lines.join("\n")
     }
@@ -311,5 +443,39 @@ mod tests {
         );
         assert!(mem.recall("bank", 5).is_empty());
         assert!(mem.recall("password", 5).is_empty());
+    }
+
+    #[test]
+    fn session_history_preserves_20min_context_and_filters_raw_dsl_actions() {
+        let mut mem = TieredMemory::new();
+        let sec = 1_000_000_000u64;
+        mem.record_episode(10 * sec, 1, None, "action", "C 750 490".into());
+        assert!(
+            !mem.episodic_summary(5).contains("C 750 490"),
+            "raw DSL coordinates must never leak into Recent context"
+        );
+
+        mem.record_turn_outcome(
+            60 * sec,
+            Some("firefox".into()),
+            "open hacker news".into(),
+            "opened https://news.ycombinator.com".into(),
+            false,
+        );
+        mem.record_turn_outcome(
+            (21 * 60) * sec,
+            Some("firefox".into()),
+            "click the first link".into(),
+            "clicked target (750, 490)".into(),
+            true,
+        );
+
+        let now = (21 * 60 + 15) * sec;
+        let hist = mem.session_history(now, 10);
+        assert!(hist.contains("20m ago [firefox]: \"open hacker news\""));
+        assert!(hist.contains("15s ago [firefox]: \"click the first link\""));
+        assert!(hist.contains("NO visual change"));
+        assert!(needs_recall("what did we do till now?"));
+        assert!(needs_recall("give me a recap of our session history"));
     }
 }

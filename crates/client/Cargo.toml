@@ -1,9 +1,14 @@
 [package]
 name = "superfluid-client"
+default-run = "superfluid-client"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
+reqwest = { workspace = true, features = ["json"] }
+http = "1"
+futures-util = {version="0.3", features=["sink"]}
+tokio-websockets = {version="0.13", features=["client","rustls-webpki-roots","ring","fastrand"]}
 superfluid-protocol.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
@@ -18,3 +23,7 @@ webrtc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+zbus = "5"
+
+[dev-dependencies]
+tokio-websockets = { version = "0.13", features = ["server"] }

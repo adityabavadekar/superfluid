@@ -2,10 +2,11 @@
 //! llama.cpp) running at `$0` API cost.
 //!
 //! Uses direct HTTP/1.1 SSE over `tokio::net::TcpStream` with zero extra TLS
-//! client crates, locked [`SYSTEM_PREFIX`] caching, rolling 3-frame compaction,
+//! client crates, locked system-prompt prefix caching, rolling 3-frame compaction,
 //! and cancellation-aware streaming.
 
-use super::{PlanRequest, StreamingBackend, UsageStats, prompt::SYSTEM_PREFIX};
+use super::{PlanRequest, StreamingBackend, UsageStats};
+use crate::prompts::{UNIFIED_DSL_SYSTEM, user_message_with_memory};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
@@ -73,6 +74,8 @@ impl OpenAiCompatBackend {
             req.hot_frames.iter().collect()
         };
 
+        let sys = req.system_prompt.as_deref().unwrap_or(UNIFIED_DSL_SYSTEM);
+
         // Native Ollama `/api/chat` supports `think: false` and `keep_alive: -1`
         // to cut CPU reasoning overhead and prevent cold model reloads.
         // Send only the latest frame on local Ollama to avoid 3x vision-encode cost
@@ -84,21 +87,7 @@ impl OpenAiCompatBackend {
                 frames.last().copied().filter(|f| !f.is_empty())
             };
             let images: Vec<String> = latest.into_iter().map(|f| B64.encode(f)).collect();
-            let mut local_text = String::new();
-            local_text.push_str("User command: ");
-            local_text.push_str(&req.user_prompt);
-            if !req.recalled_context.is_empty() {
-                local_text.push_str("\n\nRecalled memory:\n");
-                for item in &req.recalled_context {
-                    local_text.push_str("- ");
-                    local_text.push_str(item);
-                    local_text.push('\n');
-                }
-            }
-            if !req.episodic_summary.is_empty() {
-                local_text.push_str("\n\nRecent context:\n");
-                local_text.push_str(&req.episodic_summary);
-            }
+            let local_text = user_message_with_memory(req, false);
             return json!({
                 "model": self.model,
                 "stream": true,
@@ -106,7 +95,7 @@ impl OpenAiCompatBackend {
                 "keep_alive": -1,
                 "options": {"temperature": 0, "num_predict": 32},
                 "messages": [
-                    {"role": "system", "content": SYSTEM_PREFIX},
+                    {"role": "system", "content": sys},
                     {"role": "user", "content": local_text, "images": images}
                 ]
             });
@@ -132,7 +121,7 @@ impl OpenAiCompatBackend {
             "max_tokens": 32,
             "reasoning_effort": "none",
             "messages": [
-                {"role": "system", "content": SYSTEM_PREFIX},
+                {"role": "system", "content": sys},
                 {"role": "user", "content": content}
             ]
         })
@@ -303,8 +292,11 @@ mod tests {
             recalled_context: vec!["Artemis II".into()],
             system_prompt: None,
             chain_turns: Vec::new(),
+            escalate_model: false,
+            media_resolution_override: None,
+            thinking_budget_override: None,
         });
-        assert_eq!(payload["messages"][0]["content"], SYSTEM_PREFIX);
+        assert_eq!(payload["messages"][0]["content"], UNIFIED_DSL_SYSTEM);
         assert_eq!(payload["stream"], true);
         let parts = payload["messages"][1]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 3); // 2 hot frames + 1 text (prefix-cache order)
@@ -332,6 +324,9 @@ mod tests {
             recalled_context: Vec::new(),
             system_prompt: None,
             chain_turns: Vec::new(),
+            escalate_model: false,
+            media_resolution_override: None,
+            thinking_budget_override: None,
         });
         let imgs = payload["messages"][1]["images"].as_array().unwrap();
         assert_eq!(imgs.len(), 1);

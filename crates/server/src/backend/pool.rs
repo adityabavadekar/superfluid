@@ -1,20 +1,22 @@
-//! Dynamic, config-driven round-robin inference pool (`PoolBackend`).
+//! Dynamic, config-driven inference pool (`PoolBackend`) with priority-first
+//! model selection, multi-key rotation, cooldown failover, and TTFB hedging.
 //!
 //! Any OpenAI-compatible provider (Groq, OpenRouter, Together, Fireworks,
 //! DeepSeek, vLLM, llama.cpp) or Gemini endpoint plugs in via a JSON config file
 //! (`--providers <path>` or `config/providers.json`) with **zero code changes**.
 //!
-//! Scheduling interleaves across providers while each provider rotates its own
-//! `models` list in round-robin order. Failed or rate-limited `(provider, model)`
-//! slots enter a temporary cooldown and fail over immediately to the next healthy
-//! matching slot. Slots are capability-filtered by `vision` so frame requests
-//! never route to text-only models (Groq vision is intentionally excluded).
+//! Scheduling rotates across distinct provider/key slots (`gemini`, `gemini#2`, ...)
+//! while keeping each provider's `models` list **priority-first** (always preferring
+//! index `0` on healthy turns and reserving secondary models for cooldown failover
+//! or tail-spike hedging). If the primary slot does not produce a first chunk within
+//! `SUPERFLUID_HEDGE_MS` (default `3500 ms`), the next matching candidate races in
+//! parallel and the slower stream is cancelled immediately.
 
 use super::{
     PlanRequest, StreamingBackend, UsageStats,
     gemini::{GeminiBackend, shared_http_client},
-    prompt::SYSTEM_PREFIX,
 };
+use crate::prompts::{UNIFIED_DSL_SYSTEM, user_message_with_memory};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Map, Value, json};
@@ -71,7 +73,6 @@ pub struct LastSelection {
 struct ActiveProvider {
     cfg: ProviderConfig,
     api_key: Option<String>,
-    next_model: AtomicUsize,
 }
 
 /// Round-robin multi-provider, multi-model inference pool with cooldown failover.
@@ -171,7 +172,7 @@ impl PoolBackend {
                     }
                     ProviderKind::OpenAiCompat => String::new(),
                 });
-            if endpoint.is_empty() {
+            if endpoint.trim().is_empty() {
                 bail!("provider '{name}' missing 'endpoint'");
             }
             let api_key_env = item["api_key_env"].as_str().map(str::to_string);
@@ -246,6 +247,9 @@ impl PoolBackend {
     pub fn from_config(cfg: PoolConfig) -> Result<Self> {
         let mut active = Vec::new();
         for p in cfg.providers {
+            if p.kind == ProviderKind::Gemini && p.api_key_env.is_none() {
+                bail!("Gemini provider '{}' requires api_key_env", p.name);
+            }
             match &p.api_key_env {
                 Some(env_name) => {
                     let Ok(raw) = std::env::var(env_name) else {
@@ -268,7 +272,6 @@ impl PoolBackend {
                         active.push(Arc::new(ActiveProvider {
                             cfg: slot_cfg,
                             api_key: Some(key),
-                            next_model: AtomicUsize::new(0),
                         }));
                     }
                 }
@@ -276,7 +279,6 @@ impl PoolBackend {
                     active.push(Arc::new(ActiveProvider {
                         cfg: p,
                         api_key: None,
-                        next_model: AtomicUsize::new(0),
                     }));
                 }
             }
@@ -322,51 +324,75 @@ impl PoolBackend {
         self.last.lock().unwrap().clone()
     }
 
-    /// Compute the interleaved candidate order `(provider_idx, model_idx)`
-    /// starting at the next round-robin cursor, honoring `require_vision` and
-    /// skipping slots currently in cooldown (unless *every* matching slot is cooling).
-    fn plan_candidates(&self, require_vision: bool) -> Vec<(usize, usize)> {
+    /// True if either `req.jpeg` or any chained turn carries an image.
+    fn request_requires_vision(req: &PlanRequest) -> bool {
+        !req.jpeg.is_empty()
+            || req
+                .chain_turns
+                .iter()
+                .any(|t| t.jpeg.as_ref().is_some_and(|j| !j.is_empty()))
+    }
+
+    /// Compute the priority-first candidate order `(provider_idx, model_idx)`.
+    ///
+    /// Rotates across distinct provider/key slots (`gemini`, `gemini#2`, ...) on
+    /// every call while keeping each provider's `models` list strictly priority-first
+    /// (all providers' model `0` ahead of any provider's fallback model `1`),
+    /// honoring `require_vision` and skipping slots currently in cooldown.
+    fn plan_candidates(&self, require_vision: bool, escalate_model: bool) -> Vec<(usize, usize)> {
         let now = Instant::now();
         let n_prov = self.providers.len();
         let start_p = self.next_provider.fetch_add(1, Ordering::Relaxed) % n_prov;
-        let mut matching_providers: Vec<usize> = (0..n_prov)
+        let matching_providers: Vec<usize> = (0..n_prov)
             .map(|offset| (start_p + offset) % n_prov)
             .filter(|&i| !require_vision || self.providers[i].cfg.vision)
             .collect();
         if matching_providers.is_empty() {
             return Vec::new();
         }
-        // For text-only calls, prefer fast text-only providers (e.g. Groq) ahead
-        // of slower vision providers while keeping vision providers as failover.
-        if !require_vision
+        // For text-only calls, keep fast text-only tiers (all their models in
+        // priority order) ahead of slower vision providers while keeping vision
+        // providers as fallback.
+        let mut all = Vec::new();
+        let groups: Vec<Vec<usize>> = if !require_vision
             && matching_providers
                 .iter()
                 .any(|&i| !self.providers[i].cfg.vision)
         {
-            matching_providers.sort_by_key(|&i| self.providers[i].cfg.vision);
-        }
-        let max_models = matching_providers
-            .iter()
-            .map(|&i| self.providers[i].cfg.models.len())
-            .max()
-            .unwrap_or(0);
+            let text_only: Vec<usize> = matching_providers
+                .iter()
+                .copied()
+                .filter(|&i| !self.providers[i].cfg.vision)
+                .collect();
+            let vision_only: Vec<usize> = matching_providers
+                .iter()
+                .copied()
+                .filter(|&i| self.providers[i].cfg.vision)
+                .collect();
+            vec![text_only, vision_only]
+        } else {
+            vec![matching_providers]
+        };
 
-        // Interleave providers across model rounds so consecutive requests
-        // alternate providers AND rotate each provider's own model list.
-        let mut all = Vec::new();
-        for round in 0..max_models {
-            for &pi in &matching_providers {
-                let p = &self.providers[pi];
-                let m_len = p.cfg.models.len();
-                if round >= m_len {
-                    continue;
+        // Priority-first across model tiers (`model_idx = 0`, then `1`, ...) on healthy
+        // turns, or escalated (`1..max`, then `0`) when recovering from stagnant steps.
+        for group in groups {
+            let max_models = group
+                .iter()
+                .map(|&i| self.providers[i].cfg.models.len())
+                .max()
+                .unwrap_or(0);
+            let tier_order: Vec<usize> = if escalate_model && max_models > 1 {
+                (1..max_models).chain(std::iter::once(0)).collect()
+            } else {
+                (0..max_models).collect()
+            };
+            for model_idx in tier_order {
+                for &pi in &group {
+                    if model_idx < self.providers[pi].cfg.models.len() {
+                        all.push((pi, model_idx));
+                    }
                 }
-                let base = if round == 0 {
-                    p.next_model.fetch_add(1, Ordering::Relaxed) % m_len
-                } else {
-                    (p.next_model.load(Ordering::Relaxed) + round - 1) % m_len
-                };
-                all.push((pi, base));
             }
         }
         let cd = self.cooldowns.lock().unwrap();
@@ -386,24 +412,7 @@ impl PoolBackend {
     }
 
     fn build_openai_body(cfg: &ProviderConfig, model: &str, req: &PlanRequest) -> Value {
-        let mut text = String::new();
-        text.push_str("User command: ");
-        text.push_str(&req.user_prompt);
-        if cfg.vision && req.system_prompt.is_none() {
-            text.push_str("\n(Coordinates: x=left->right 0..1000, y=top->bottom 0..1000. Emit:\nACT\nC 500 300)");
-        }
-        if !req.recalled_context.is_empty() {
-            text.push_str("\n\nRecalled memory:\n");
-            for item in &req.recalled_context {
-                text.push_str("- ");
-                text.push_str(item);
-                text.push('\n');
-            }
-        }
-        if !req.episodic_summary.is_empty() {
-            text.push_str("\n\nRecent context:\n");
-            text.push_str(&req.episodic_summary);
-        }
+        let text = user_message_with_memory(req, cfg.vision);
 
         let user_content = if cfg.vision && !req.jpeg.is_empty() {
             json!([
@@ -417,20 +426,35 @@ impl PoolBackend {
             json!(text)
         };
 
-        let sys = req.system_prompt.unwrap_or(SYSTEM_PREFIX);
+        let sys = req.system_prompt.as_deref().unwrap_or(UNIFIED_DSL_SYSTEM);
         let mut messages = vec![
             json!({"role": "system", "content": sys}),
             json!({"role": "user", "content": user_content}),
         ];
-        for (assistant_out, followup) in &req.chain_turns {
-            messages.push(json!({"role": "assistant", "content": assistant_out}));
-            messages.push(json!({"role": "user", "content": followup}));
+        for turn in &req.chain_turns {
+            messages.push(json!({"role": "assistant", "content": turn.assistant}));
+            let u_content = if cfg.vision
+                && let Some(frame) = &turn.jpeg
+                && !frame.is_empty()
+            {
+                json!([
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:image/jpeg;base64,{}", B64.encode(frame))}
+                    },
+                    {"type": "text", "text": turn.user}
+                ])
+            } else {
+                json!(turn.user)
+            };
+            messages.push(json!({"role": "user", "content": u_content}));
         }
+        let temp = if req.escalate_model { 0.4 } else { 0.0 };
         let mut payload = json!({
             "model": model,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "temperature": 0,
+            "temperature": temp,
             "max_tokens": cfg.max_tokens,
             "messages": messages
         });
@@ -563,19 +587,86 @@ impl PoolBackend {
             bail!("gemini provider '{}' missing API key", provider.cfg.name);
         };
         let backend = GeminiBackend::with_key(model.to_string(), key.clone())?;
-        let cloned = PlanRequest {
-            epoch: req.epoch,
-            frame: req.frame,
-            resolution: req.resolution,
-            jpeg: req.jpeg.clone(),
-            hot_frames: req.hot_frames.clone(),
-            user_prompt: req.user_prompt.clone(),
-            episodic_summary: req.episodic_summary.clone(),
-            recalled_context: req.recalled_context.clone(),
-            system_prompt: req.system_prompt,
-            chain_turns: req.chain_turns.clone(),
+        backend
+            .stream(req.clone(), chunks.clone(), cancel.clone())
+            .await
+    }
+
+    fn spawn_slot(
+        provider: Arc<ActiveProvider>,
+        model: String,
+        req: PlanRequest,
+        cancel: CancellationToken,
+    ) -> (
+        mpsc::Receiver<String>,
+        tokio::task::JoinHandle<Result<UsageStats>>,
+    ) {
+        let (tx, rx) = mpsc::channel::<String>(32);
+        let handle = tokio::spawn(async move {
+            match provider.cfg.kind {
+                ProviderKind::OpenAiCompat => {
+                    Self::call_openai_compat(&provider, &model, &req, &tx, &cancel).await
+                }
+                ProviderKind::Gemini => {
+                    Self::call_gemini(&provider, &model, &req, &tx, &cancel).await
+                }
+            }
+        });
+        (rx, handle)
+    }
+
+    async fn drain_slot(
+        first_chunk: String,
+        mut rx: mpsc::Receiver<String>,
+        handle: tokio::task::JoinHandle<Result<UsageStats>>,
+        chunks: &mpsc::Sender<String>,
+        cancel: &CancellationToken,
+    ) -> Result<UsageStats> {
+        let _ = chunks.send(first_chunk).await;
+        while !cancel.is_cancelled() {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => break,
+                item = rx.recv() => item,
+            };
+            let Some(c) = next else { break };
+            let _ = chunks.send(c).await;
+        }
+        handle
+            .await
+            .map_err(|e| anyhow::anyhow!("pool slot join error: {e}"))?
+    }
+
+    fn record_slot_error(
+        &self,
+        slot: (usize, usize),
+        attempt: usize,
+        will_failover: bool,
+        e: &anyhow::Error,
+    ) {
+        let p = &self.providers[slot.0];
+        let model = &p.cfg.models[slot.1];
+        let msg = e.to_string();
+        let is_rate_limit = msg.contains("429")
+            || msg.to_lowercase().contains("rate limit")
+            || msg.to_lowercase().contains("resource_exhausted");
+        let cd = if is_rate_limit {
+            Duration::from_secs(60)
+        } else {
+            self.cooldown
         };
-        backend.stream(cloned, chunks.clone(), cancel.clone()).await
+        crate::dashboard::record(json!({
+            "ns": superfluid_protocol::now_ns(),
+            "event": "LLM_ERROR",
+            "component": "pool",
+            "provider": p.cfg.name,
+            "model": model,
+            "rate_limited": is_rate_limit,
+            "cooldown_secs": cd.as_secs(),
+            "attempt": attempt,
+            "will_failover": will_failover,
+            "error": msg.chars().take(280).collect::<String>()
+        }));
+        self.mark_cooldown(slot, cd);
     }
 }
 
@@ -591,24 +682,180 @@ impl StreamingBackend for PoolBackend {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<UsageStats>> {
         Box::pin(async move {
-            let require_vision = !req.jpeg.is_empty();
-            let mut candidates = self.plan_candidates(require_vision);
-            // If all vision providers fail (e.g. Gemini 429 quota), fall back gracefully
-            // to healthy text-only providers (e.g. Groq) so URL/window/shell/say commands
-            // still execute cleanly instead of returning an empty turn.
-            if require_vision {
-                for slot in self.plan_candidates(false) {
-                    if !candidates.contains(&slot) {
-                        candidates.push(slot);
-                    }
-                }
-            }
+            let require_vision = Self::request_requires_vision(&req);
+            let candidates = self.plan_candidates(require_vision, req.escalate_model);
             if candidates.is_empty() {
                 bail!("no matching providers available (require_vision={require_vision})");
             }
             let total_candidates = candidates.len();
             let mut last_err = None;
-            for (idx, (pi, mi)) in candidates.into_iter().enumerate() {
+            let mut start_idx = 0usize;
+
+            // TTFB tail-spike hedging: if the primary slot does not emit its first
+            // token within `SUPERFLUID_HEDGE_MS` (default 2400 ms), race candidate #2
+            // in parallel and cancel the slower stream on first chunk.
+            let hedge_ms = std::env::var("SUPERFLUID_HEDGE_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2400);
+            let can_hedge = hedge_ms > 0
+                && candidates.len() >= 2
+                && (!require_vision || self.providers[candidates[1].0].cfg.vision);
+
+            if can_hedge && !cancel.is_cancelled() {
+                let slot0 = candidates[0];
+                let slot1 = candidates[1];
+                let p0 = self.providers[slot0.0].clone();
+                let m0 = p0.cfg.models[slot0.1].clone();
+                let c0 = cancel.child_token();
+                let (mut rx0, h0) =
+                    Self::spawn_slot(p0.clone(), m0.clone(), req.clone(), c0.clone());
+
+                enum FirstWait {
+                    Chunk(String),
+                    Closed,
+                    TimedOut,
+                    Cancelled,
+                }
+                let wait0 = tokio::select! {
+                    _ = cancel.cancelled() => FirstWait::Cancelled,
+                    res = rx0.recv() => match res {
+                        Some(s) => FirstWait::Chunk(s),
+                        None => FirstWait::Closed,
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(hedge_ms)) => FirstWait::TimedOut,
+                };
+
+                match wait0 {
+                    FirstWait::Cancelled => {
+                        c0.cancel();
+                        return Ok(UsageStats::default());
+                    }
+                    FirstWait::Chunk(first) => {
+                        let usage = Self::drain_slot(first, rx0, h0, &chunks, &cancel).await?;
+                        *self.last.lock().unwrap() = LastSelection {
+                            provider: p0.cfg.name.clone(),
+                            model: m0,
+                            failovers: 0,
+                        };
+                        return Ok(usage);
+                    }
+                    FirstWait::Closed => {
+                        let err = match h0.await {
+                            Ok(Ok(usage)) => {
+                                *self.last.lock().unwrap() = LastSelection {
+                                    provider: p0.cfg.name.clone(),
+                                    model: m0,
+                                    failovers: 0,
+                                };
+                                return Ok(usage);
+                            }
+                            Ok(Err(e)) => e,
+                            Err(e) => anyhow::anyhow!("pool slot join error: {e}"),
+                        };
+                        self.record_slot_error(slot0, 1, total_candidates > 1, &err);
+                        last_err = Some(err);
+                        start_idx = 1;
+                    }
+                    FirstWait::TimedOut => {
+                        let p1 = self.providers[slot1.0].clone();
+                        let m1 = p1.cfg.models[slot1.1].clone();
+                        let c1 = cancel.child_token();
+                        let (mut rx1, h1) =
+                            Self::spawn_slot(p1.clone(), m1.clone(), req.clone(), c1.clone());
+
+                        let mut h0_opt = Some(h0);
+                        let mut h1_opt = Some(h1);
+                        let mut rx0_alive = true;
+                        let mut rx1_alive = true;
+
+                        while rx0_alive || rx1_alive {
+                            enum RaceEvent {
+                                Cancelled,
+                                Primary(Option<String>),
+                                Hedge(Option<String>),
+                            }
+                            let ev = tokio::select! {
+                                _ = cancel.cancelled() => RaceEvent::Cancelled,
+                                r = rx0.recv(), if rx0_alive => RaceEvent::Primary(r),
+                                r = rx1.recv(), if rx1_alive => RaceEvent::Hedge(r),
+                            };
+                            match ev {
+                                RaceEvent::Cancelled => {
+                                    c0.cancel();
+                                    c1.cancel();
+                                    return Ok(UsageStats::default());
+                                }
+                                RaceEvent::Primary(Some(first)) => {
+                                    c1.cancel();
+                                    let h0 = h0_opt.take().unwrap();
+                                    let usage =
+                                        Self::drain_slot(first, rx0, h0, &chunks, &cancel).await?;
+                                    *self.last.lock().unwrap() = LastSelection {
+                                        provider: p0.cfg.name.clone(),
+                                        model: m0,
+                                        failovers: 0,
+                                    };
+                                    return Ok(usage);
+                                }
+                                RaceEvent::Hedge(Some(first)) => {
+                                    c0.cancel();
+                                    crate::dashboard::record(json!({
+                                        "ns": superfluid_protocol::now_ns(),
+                                        "event": "LLM_HEDGE_WIN",
+                                        "component": "pool",
+                                        "primary_provider": p0.cfg.name,
+                                        "primary_model": m0,
+                                        "winner_provider": p1.cfg.name,
+                                        "winner_model": m1,
+                                        "hedge_ms": hedge_ms
+                                    }));
+                                    let h1 = h1_opt.take().unwrap();
+                                    let usage =
+                                        Self::drain_slot(first, rx1, h1, &chunks, &cancel).await?;
+                                    *self.last.lock().unwrap() = LastSelection {
+                                        provider: p1.cfg.name.clone(),
+                                        model: m1,
+                                        failovers: 1,
+                                    };
+                                    return Ok(usage);
+                                }
+                                RaceEvent::Primary(None) => {
+                                    rx0_alive = false;
+                                    if let Some(h0) = h0_opt.take()
+                                        && let Ok(Err(e)) = h0.await
+                                    {
+                                        self.record_slot_error(
+                                            slot0,
+                                            1,
+                                            rx1_alive || total_candidates > 2,
+                                            &e,
+                                        );
+                                        last_err = Some(e);
+                                    }
+                                }
+                                RaceEvent::Hedge(None) => {
+                                    rx1_alive = false;
+                                    if let Some(h1) = h1_opt.take()
+                                        && let Ok(Err(e)) = h1.await
+                                    {
+                                        self.record_slot_error(
+                                            slot1,
+                                            2,
+                                            rx0_alive || total_candidates > 2,
+                                            &e,
+                                        );
+                                        last_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        start_idx = 2;
+                    }
+                }
+            }
+
+            for (idx, (pi, mi)) in candidates.into_iter().enumerate().skip(start_idx) {
                 if cancel.is_cancelled() {
                     return Ok(UsageStats::default());
                 }
@@ -643,28 +890,7 @@ impl StreamingBackend for PoolBackend {
                         return Ok(usage);
                     }
                     Err(e) => {
-                        let msg = e.to_string();
-                        let is_rate_limit = msg.contains("429")
-                            || msg.to_lowercase().contains("rate limit")
-                            || msg.to_lowercase().contains("resource_exhausted");
-                        let cd = if is_rate_limit {
-                            Duration::from_secs(60)
-                        } else {
-                            self.cooldown
-                        };
-                        crate::dashboard::record(json!({
-                            "ns": superfluid_protocol::now_ns(),
-                            "event": "LLM_ERROR",
-                            "component": "pool",
-                            "provider": p.cfg.name,
-                            "model": model,
-                            "rate_limited": is_rate_limit,
-                            "cooldown_secs": cd.as_secs(),
-                            "attempt": idx + 1,
-                            "will_failover": idx + 1 < total_candidates,
-                            "error": msg.chars().take(280).collect::<String>()
-                        }));
-                        self.mark_cooldown((pi, mi), cd);
+                        self.record_slot_error((pi, mi), idx + 1, idx + 1 < total_candidates, &e);
                         last_err = Some(e);
                     }
                 }
@@ -679,7 +905,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_dynamic_provider_config_and_interleaves_round_robin() -> Result<()> {
+    fn rejects_gemini_without_key_configuration() -> Result<()> {
+        let cfg = PoolBackend::parse_json(
+            r#"{"providers":[{"kind":"gemini","name":"gemini","models":["vision"]}]}"#,
+        )?;
+        assert!(PoolBackend::from_config(cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_dynamic_provider_config_and_uses_priority_first_models() -> Result<()> {
         let json = r#"{
             "cooldown_secs": 30,
             "providers": [
@@ -698,10 +933,11 @@ mod tests {
                     "models": ["google/gemini-2.5-flash"]
                 },
                 {
-                    "name": "gemini",
-                    "kind": "gemini",
+                    "name": "local",
+                    "kind": "openai_compat",
+                    "endpoint": "http://localhost:8000/v1/chat/completions",
                     "vision": true,
-                    "models": ["gemini-2.5-flash"]
+                    "models": ["gemini-3.1-flash-lite", "gemini-2.5-flash"]
                 }
             ]
         }"#;
@@ -709,7 +945,7 @@ mod tests {
         let pool = PoolBackend::from_config(cfg)?;
 
         // Vision requests MUST exclude text-only Groq completely.
-        let vision_order = pool.plan_candidates(true);
+        let vision_order = pool.plan_candidates(true, false);
         assert!(
             vision_order
                 .iter()
@@ -720,19 +956,30 @@ mod tests {
                 .iter()
                 .all(|&(pi, _)| pool.providers[pi].cfg.name != "groq")
         );
+        // Priority-first: primary models (idx 0) always precede fallback models (idx 1).
+        let last_primary = vision_order.iter().rposition(|&(_, mi)| mi == 0).unwrap();
+        let first_fallback = vision_order.iter().position(|&(_, mi)| mi == 1).unwrap();
+        assert!(last_primary < first_fallback);
 
-        // Text requests prefer fast text-only providers first and rotate their models.
-        let t1 = pool.plan_candidates(false);
-        let t2 = pool.plan_candidates(false);
+        // Escalation promotes stronger model tiers (idx 1) ahead of fast default (idx 0).
+        let escalated = pool.plan_candidates(true, true);
+        assert_eq!(escalated[0].1, 1);
+
+        // Text requests prefer fast text-only providers first and keep model 0 sticky.
+        let t1 = pool.plan_candidates(false, false);
+        let t2 = pool.plan_candidates(false, false);
         assert_eq!(pool.providers[t1[0].0].cfg.name, "groq");
-        assert_ne!(t1[0].1, t2[0].1); // rotates models within Groq
+        assert_eq!(t1[0].1, 0);
+        assert_eq!(t2[0].1, 0);
 
-        // Cooldown removes a failing slot from the front of the rotation.
+        // Cooldown removes a failing primary slot and promotes fallback model 1.
         pool.mark_cooldown((0, 0), Duration::from_secs(60));
-        let t3 = pool.plan_candidates(false);
+        let t3 = pool.plan_candidates(false, false);
         assert!(!t3.contains(&(0, 0)));
+        assert_eq!(t3[0], (0, 1));
 
-        // Comma-separated multi-key env var expands into distinct failover slots.
+        // Comma-separated multi-key env var expands into distinct failover slots
+        // and rotates keys while keeping primary model 0 sticky on every key.
         unsafe { std::env::set_var("SUPERFLUID_TEST_MULTI_KEYS", "k1, k2 , ,k3") };
         let multi = PoolBackend::from_config(PoolConfig {
             cooldown_secs: 30,
@@ -742,7 +989,7 @@ mod tests {
                 endpoint: "https://generativelanguage.googleapis.com/v1beta/models".into(),
                 api_key_env: Some("SUPERFLUID_TEST_MULTI_KEYS".into()),
                 vision: true,
-                models: vec!["gemini-3.1-flash-lite".into()],
+                models: vec!["gemini-3.1-flash-lite".into(), "gemini-2.5-flash".into()],
                 extra_headers: BTreeMap::new(),
                 extra_body: Map::new(),
                 max_tokens: 1536,
@@ -755,6 +1002,32 @@ mod tests {
             .map(|p| p.cfg.name.as_str())
             .collect();
         assert_eq!(names, vec!["gemini", "gemini#2", "gemini#3"]);
+        let m1 = multi.plan_candidates(true, false);
+        let m2 = multi.plan_candidates(true, false);
+        assert_eq!(m1[0].1, 0);
+        assert_eq!(m2[0].1, 0);
+        assert_ne!(m1[0].0, m2[0].0);
+
+        let pruned_root_req = PlanRequest {
+            epoch: 1,
+            frame: 10,
+            resolution: [1280, 800],
+            jpeg: bytes::Bytes::new(),
+            hot_frames: Vec::new(),
+            user_prompt: "continue".into(),
+            episodic_summary: String::new(),
+            recalled_context: Vec::new(),
+            system_prompt: None,
+            chain_turns: vec![crate::backend::ChainTurn {
+                assistant: "C 100 100".into(),
+                user: "fresh frame".into(),
+                jpeg: Some(bytes::Bytes::from_static(&[0xff, 0xd8, 0xff])),
+            }],
+            escalate_model: false,
+            media_resolution_override: None,
+            thinking_budget_override: None,
+        };
+        assert!(PoolBackend::request_requires_vision(&pruned_root_req));
         Ok(())
     }
 }

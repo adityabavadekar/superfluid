@@ -17,6 +17,7 @@ benchmarks/
 /target/
 
 /logs/
+/sessions/
 
 .env
 .env.*

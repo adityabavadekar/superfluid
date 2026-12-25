@@ -1,0 +1,100 @@
+A||open the browser
+A||please bring up my inbox
+A||go to settings
+A||can you launch the terminal
+A||start the calculator
+A||could you look for a ride to the airport
+A||I want you to find somewhere good for dinner
+A||scroll down a page
+A||click the red icon
+A||type this sentence for me
+A||I have a busy day but please find my keys
+A||look up a restaurant close to home
+A||please search for a laptop
+A||show me my latest email
+A||I need you to find an electrician
+A||can you open a blank document
+A||would you mind finding a train to London
+A||write a letter to my landlord
+A|open calendar|open a new browser window
+A|show a map|please check my messages
+B|find photos|only the recent ones
+B|show documents|sort by size
+B|find food|actually something vegetarian
+B|look up train times|not today I mean Friday
+B|show cars|anything under ten thousand
+B|change the font|make it larger
+B|open a folder|no the other one
+B|show orders|filter them by status
+B|find summer clothing|something different instead
+B|show contacts|click the second entry
+B|find books|now select the cheapest result
+B|open mail|I meant the other account
+B|find a table tonight|we are busy today so try next week
+B|display documents|only include shared files
+B|scroll the page|go a little further
+B|show routes|use the shorter way
+B|search for a phone|just the black ones please
+B|show shoes|try the cheaper one
+B|find a hotel|make that next Tuesday
+B|open a menu|choose the last option
+C||thanks for helping
+C||I think that looks good
+C||what a nice morning
+C||how are you guys doing
+C||this is my favorite song
+C||I am having breakfast right now
+C||I'm drinking water
+C||hey folks welcome back
+C||I might go shopping later
+C||my friends love this place
+C||okay cool
+C||it was a long day at work
+C||that is really interesting
+C|show music|I love that band
+C|open the browser|my sister uses this too
+C|show the calendar|I have so many meetings
+C|show maps|we used to live there
+C||maybe I need another break
+C||good evening everyone
+C||hey are we still meeting later
+D||I would like to
+D||can you find the
+D||take me to
+D||look for a
+D||select
+D||please open
+D||show me the item in
+D||I need you to search for
+D||could you go to the
+D||switch to my
+D||can you please
+D||open a
+D||search
+D||I want
+D||write
+D||click on the
+D||find shops near
+D||send to
+D||scroll
+D||get the message from
+E|open notes|cancel
+E|show files|stop now
+E|click the button|no don't click
+E|send message|do not do that
+E|change theme|leave it alone
+E|close mail|forget that
+E|open browser|hold on
+E|search files|cancel the search
+E|type message|abort
+E|play music|please stop
+E|submit form|wait don't submit
+E|buy shoes|never mind stop
+E|call Sam|cancel my request
+E|delete the folder|don't delete anything
+E||stop it
+E||please cancel
+E||ignore that
+E||scratch my request
+E||never mind that
+E||stop right there

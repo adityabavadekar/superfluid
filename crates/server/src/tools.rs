@@ -1,44 +1,14 @@
-//! Unified single-pass agent tools and system prompt.
-//!
-//! Every natural-language turn runs through ONE model call (no separate LLM router).
-//! The model receives rich desktop context (`os`, `focused`, `open_windows`,
-//! deterministic minified UI snapshot, any `screen_cache_hit` with estimated scale
-//! and prior notes, episodic memory, and the screen image when visual pixels are
-//! attached) and emits either:
-//! - One JSON tool object or a sequential JSON array of tools (for OS branching,
-//!   app launches, URLs, overlay `say` replies, or multi-step sequences), OR
-//! - Compact two-line streaming DSL (`ACT\nC 500 300`) for instant visual clicks.
+//! Model output parsers (`PlannerTool` and streaming `"ops"` extraction).
 
 use crate::json_repair;
 use crate::ui_snapshot::HudTarget;
 use serde_json::Value;
 use superfluid_protocol::dsl::{Action, COORD_MAX};
 
-/// Unified system prompt giving the single active model full OS context, tools,
-/// overlay replies, and pixel coordinates in one pass (~420 tokens, compact for low TTFT).
-pub const UNIFIED_AGENT_PROMPT: &str = "\
-You are Superfluid, a fast real-time computer-use agent. Reply with ONLY compact single-line JSON (no prose, no markdown). Coords 0..1000 (x=left->right, y=top->bottom).
+#[allow(unused_imports)]
+pub use crate::prompts::UNIFIED_SYSTEM as UNIFIED_AGENT_PROMPT;
 
-1) Input batch (`ops` MUST be plain strings, NEVER objects like {\"C ...\"}):
-{\"plan\":\"brief plan\",\"ops\":[\"C 185 530\"],\"memo\":\"optional cross-app text\",\"next\":\"remaining sub-tasks (OMIT if done)\"}
-Ops: C x y (click), D x y (double-click), R x y (right-click), G x1 y1 x2 y2 (drag), K chord (PrimaryMod+t|PrimaryMod+plus|PrimaryMod+minus|PrimaryMod+0|Alt+Left|Enter|Escape|o|r|a|space), T text, W ms, S dx dy (wheel: S 0 -5=down, S 0 5=up). Use C #id only if `HUD targets` are listed.
-
-2) OS / Semantic tools (any tool may include \"memo\" and \"next\"):
-- {\"tool\":\"switch_or_launch\",\"app\":\"<app>\",\"window_id\":\"<id from windows>\",\"next\":\"optional\"}
-- {\"tool\":\"switch_desktop\",\"target\":\"next|prev|1|2|...|show\"}
-- {\"tool\":\"open_url\",\"url\":\"https://...\",\"next\":\"optional\"}
-- {\"tool\":\"search\",\"query\":\"...\",\"engine\":\"google|youtube\",\"next\":\"optional\"}
-- {\"tool\":\"run_cmd\",\"cmd\":\"<read-only cmd>\"}
-- {\"tool\":\"say\",\"text\":\"...\"} (ALWAYS use for chat/answers — never emit empty ops alone) / {\"tool\":\"aside\"}
-
-Rules:
-1. Check screen first: if target tab/button is visible, click it (`{\"ops\":[\"C x y\"]}`). Never press PrimaryMod+w unless asked to close a tab.
-2. Use `open_url` for websites (Gmail, Keep, GitHub, Excalidraw, LinkedIn, YouTube), `switch_or_launch` for apps, `switch_desktop` for virtual desktops, `Alt+Left` for browser back.
-3. Multi-task: execute step 1, put ALL remaining sub-tasks in `\"next\"` (omit `\"next\"` when finished — never write \"done\"/\"none\"). Carry text across apps via `\"memo\"` instead of tab ping-pong. Never repeat Completed steps.
-4. Canvas (Excalidraw/Figma): K o=circle, K r=rect, K a=arrow, G x1 y1 x2 y2=drag; <=12 ops/step + `\"next\"`. Label shapes: D cx cy -> W 100 -> K PrimaryMod+a -> T label -> K Escape.
-5. Collapsing lists (e.g. Accept buttons): click ONE + `\"next\"` to re-observe. On self-corrections, execute only the corrected intent.";
-
-/// High-level semantic tool returned by the unified agent.
+/// Semantic tool or input batch parsed from model output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlannerTool {
     SwitchOrLaunch {
@@ -51,10 +21,6 @@ pub enum PlannerTool {
     OpenUrl {
         url: String,
         browser: Option<String>,
-    },
-    Search {
-        query: String,
-        engine: String,
     },
     OpenLauncher,
     Key {
@@ -87,7 +53,7 @@ pub enum PlannerTool {
         x2: u16,
         y2: u16,
     },
-    /// Token-optimized compact DSL batch (`{"plan":"...","ops":["K r","G ..."]}`).
+    /// Compact DSL batch (`{"ops":["C x y",...]}`).
     RawActions {
         actions: Vec<Action>,
         plan: Option<String>,
@@ -95,8 +61,7 @@ pub enum PlannerTool {
     RunCmd {
         cmd: String,
     },
-    /// Pause for UI settle, capture a fresh frame, and autonomously continue
-    /// the same goal in the next step without making the user repeat themselves.
+    /// Re-observe and continue remaining sub-tasks in the next step.
     Continue {
         wait_ms: u64,
         note: Option<String>,
@@ -104,31 +69,270 @@ pub enum PlannerTool {
     Say {
         text: String,
     },
-    Aside,
+    Noop,
 }
 
-/// Parse a single JSON tool object or JSON array of tool objects from model output.
-///
-/// Recovers gracefully from minor LLM formatting glitches inside large multi-step
-/// arrays (e.g. a stray quote after a numeric coordinate like `"y2":500"`) by
-/// falling back to per-object extraction so a single typo never discards an
-/// entire 15-step diagram or workflow.
+/// Incremental SSE parser that emits each completed `"ops"`/`"actions"` string as an [`Action`].
+#[derive(Debug, Default)]
+pub struct StreamingJsonOpsParser {
+    buf: String,
+    scan_pos: usize,
+    state: StreamOpsState,
+    emitted: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StreamOpsState {
+    #[default]
+    SeekingKey,
+    ExpectColon,
+    ExpectBracket,
+    InArray,
+    Done,
+}
+
+impl StreamingJsonOpsParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of actions already emitted incrementally during this stream.
+    #[cfg(test)]
+    pub fn emitted_count(&self) -> usize {
+        self.emitted
+    }
+
+    /// Feed the next SSE chunk and return any newly completed [`Action`]s.
+    pub fn push(&mut self, chunk: &str, hud: &[HudTarget]) -> Vec<Action> {
+        if self.state == StreamOpsState::Done || chunk.is_empty() {
+            return Vec::new();
+        }
+        self.buf.push_str(chunk);
+        let mut out = Vec::new();
+        loop {
+            match self.state {
+                StreamOpsState::SeekingKey => {
+                    let bytes = self.buf.as_bytes();
+                    let Some(rel) = bytes[self.scan_pos..]
+                        .iter()
+                        .position(|&b| b == b'"' || b == b'\'')
+                    else {
+                        self.scan_pos = bytes.len();
+                        break;
+                    };
+                    let q_pos = self.scan_pos + rel;
+                    let q = bytes[q_pos];
+                    let Some(end_q) = find_closing_quote(bytes, q_pos + 1, q) else {
+                        self.scan_pos = q_pos;
+                        break;
+                    };
+                    let key = &self.buf[q_pos + 1..end_q];
+                    self.scan_pos = end_q + 1;
+                    if key == "ops" || key == "actions" {
+                        self.state = StreamOpsState::ExpectColon;
+                    }
+                }
+                StreamOpsState::ExpectColon => {
+                    self.skip_ws();
+                    let bytes = self.buf.as_bytes();
+                    if self.scan_pos >= bytes.len() {
+                        break;
+                    }
+                    if bytes[self.scan_pos] == b':' {
+                        self.scan_pos += 1;
+                        self.state = StreamOpsState::ExpectBracket;
+                    } else {
+                        self.state = StreamOpsState::SeekingKey;
+                    }
+                }
+                StreamOpsState::ExpectBracket => {
+                    self.skip_ws();
+                    let bytes = self.buf.as_bytes();
+                    if self.scan_pos >= bytes.len() {
+                        break;
+                    }
+                    if bytes[self.scan_pos] == b'[' {
+                        self.scan_pos += 1;
+                        self.state = StreamOpsState::InArray;
+                    } else {
+                        self.state = StreamOpsState::SeekingKey;
+                    }
+                }
+                StreamOpsState::InArray => {
+                    self.skip_ws_and_commas();
+                    let bytes = self.buf.as_bytes();
+                    if self.scan_pos >= bytes.len() {
+                        break;
+                    }
+                    let b = bytes[self.scan_pos];
+                    if b == b']' {
+                        self.scan_pos += 1;
+                        self.state = StreamOpsState::Done;
+                        break;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        match extract_delimited_string(&self.buf, self.scan_pos, false) {
+                            DelimitedStr::Complete {
+                                raw_inner,
+                                next_pos,
+                            } => {
+                                let unescaped = unescape_json_fragment(&raw_inner);
+                                if let Some(act) = resolve_hud_op(&unescaped, hud) {
+                                    self.emitted += 1;
+                                    out.push(act);
+                                }
+                                self.scan_pos = next_pos;
+                            }
+                            DelimitedStr::NeedMore => break,
+                            DelimitedStr::Abort => {
+                                self.state = StreamOpsState::Done;
+                                break;
+                            }
+                        }
+                    } else if b == b'{' {
+                        // Accept brace-wrapped op strings `{"C x y"}`; defer structured tool objects to post-EOF.
+                        let mut p = self.scan_pos + 1;
+                        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                            p += 1;
+                        }
+                        if p >= bytes.len() {
+                            break;
+                        }
+                        if bytes[p] != b'"' && bytes[p] != b'\'' {
+                            self.state = StreamOpsState::Done;
+                            break;
+                        }
+                        match extract_delimited_string(&self.buf, p, true) {
+                            DelimitedStr::Complete {
+                                raw_inner,
+                                next_pos,
+                            } => {
+                                let unescaped = unescape_json_fragment(&raw_inner);
+                                if let Some(act) = resolve_hud_op(&unescaped, hud) {
+                                    self.emitted += 1;
+                                    out.push(act);
+                                }
+                                self.scan_pos = next_pos;
+                            }
+                            DelimitedStr::NeedMore => break,
+                            DelimitedStr::Abort => {
+                                self.state = StreamOpsState::Done;
+                                break;
+                            }
+                        }
+                    } else {
+                        self.state = StreamOpsState::Done;
+                        break;
+                    }
+                }
+                StreamOpsState::Done => break,
+            }
+        }
+        out
+    }
+
+    fn skip_ws(&mut self) {
+        let bytes = self.buf.as_bytes();
+        while self.scan_pos < bytes.len() && bytes[self.scan_pos].is_ascii_whitespace() {
+            self.scan_pos += 1;
+        }
+    }
+
+    fn skip_ws_and_commas(&mut self) {
+        let bytes = self.buf.as_bytes();
+        while self.scan_pos < bytes.len()
+            && (bytes[self.scan_pos].is_ascii_whitespace() || bytes[self.scan_pos] == b',')
+        {
+            self.scan_pos += 1;
+        }
+    }
+}
+
+enum DelimitedStr {
+    Complete { raw_inner: String, next_pos: usize },
+    NeedMore,
+    Abort,
+}
+
+fn find_closing_quote(bytes: &[u8], mut i: usize, q: u8) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == q {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads a quoted string starting at `q_pos` once its closing quote is followed by a delimiter.
+fn extract_delimited_string(buf: &str, q_pos: usize, brace_wrapped: bool) -> DelimitedStr {
+    let bytes = buf.as_bytes();
+    let q = bytes[q_pos];
+    let mut search = q_pos + 1;
+    while let Some(end_q) = find_closing_quote(bytes, search, q) {
+        let mut after = end_q + 1;
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if after >= bytes.len() {
+            return DelimitedStr::NeedMore;
+        }
+        let delim = bytes[after];
+        if brace_wrapped {
+            if delim == b'}' {
+                return DelimitedStr::Complete {
+                    raw_inner: buf[q_pos + 1..end_q].to_string(),
+                    next_pos: after + 1,
+                };
+            }
+            if delim == b':' {
+                return DelimitedStr::Abort;
+            }
+        } else if delim == b',' || delim == b']' {
+            return DelimitedStr::Complete {
+                raw_inner: buf[q_pos + 1..end_q].to_string(),
+                next_pos: end_q + 1,
+            };
+        }
+        // Unescaped inner quote inside string literal; keep searching.
+        search = end_q + 1;
+    }
+    DelimitedStr::NeedMore
+}
+
+fn unescape_json_fragment(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    if let Ok(s) = serde_json::from_str::<String>(&format!("\"{raw}\"")) {
+        return s;
+    }
+    raw.replace("\\\"", "\"")
+        .replace("\\'", "'")
+        .replace("\\\\", "\\")
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+}
+
+/// Parses JSON tool objects or arrays from model output.
 #[allow(dead_code)]
 pub fn parse_tool_calls(raw: &str) -> Option<Vec<PlannerTool>> {
     parse_tool_calls_with_hud(raw, &[])
 }
 
-/// Parse tool calls while resolving any HUD target references (`C #14`, `D #14`,
-/// `{"tool":"click","id":14}`) directly to their exact measured `(cx, cy)` centers.
-///
-/// Layered recovery pipeline (never silently drops valid model intent):
-/// 1. Fast path + pure-Rust forgiving [`json_repair::parse_repaired_values`] (recovers
-///    markdown fences, truncated JSON, brace-wrapped ops `[{"C 185 530"}]`, single quotes,
-///    unquoted keys, unescaped inner quotes, stray number quotes, missing/trailing commas,
-///    comments, Python `True`/`False`/`None`, and NDJSON multi-objects).
-/// 2. Last-resort semantic salvage for catastrophically mangled outputs (`"C 185 530"`,
-///    `"G 100 200 300 400"`, `"url":"https://..."`).
+/// Parses tool calls with JSON repair, HUD `#id` resolution, Zero-JSON 1-line verbs, and last-resort op salvage.
 pub fn parse_tool_calls_with_hud(raw: &str, hud: &[HudTarget]) -> Option<Vec<PlannerTool>> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') && !trimmed.starts_with("```") {
+        let dsl = parse_dsl_tool_calls(trimmed, hud);
+        if !dsl.is_empty() {
+            return Some(dsl);
+        }
+    }
     let mut out = Vec::new();
     for val in json_repair::parse_repaired_values(raw) {
         out.extend(parse_value_tools(&val, hud));
@@ -136,10 +340,196 @@ pub fn parse_tool_calls_with_hud(raw: &str, hud: &[HudTarget]) -> Option<Vec<Pla
     if !out.is_empty() {
         return Some(out);
     }
+    let dsl = parse_dsl_tool_calls(trimmed, hud);
+    if !dsl.is_empty() {
+        return Some(dsl);
+    }
 
-    // Last-resort salvage: scan raw text for quoted DSL ops or bare tool URLs.
     let salvaged = salvage_ops_from_mangled(raw, hud);
     (!salvaged.is_empty()).then_some(salvaged)
+}
+
+/// Parses Zero-JSON 1-line verb responses (`OPEN`, `APP`, `DESK`, `CMD`, `SAY`, `NOOP`, `NEXT`,
+/// and compact UI ops `C/D/R/M/G/K/T/W/S`).
+/// Guard against LLM token-repetition degeneration loops (e.g. emitting
+/// `C 500 740 / W 1000` 144 times in a single step, flooding the client queue).
+/// Truncates 1-op/2-op cycles after 2 repeats and caps any non-canvas step to
+/// 16 ops (24 ops when canvas drags are present).
+fn sanitize_degenerated_ops(mut acts: Vec<Action>) -> Vec<Action> {
+    let has_drag = acts.iter().any(|a| matches!(a, Action::Drag { .. }));
+    let cap = if has_drag { 24 } else { 16 };
+    let mut clean: Vec<Action> = Vec::with_capacity(acts.len().min(cap));
+    let mut dsls: Vec<String> = Vec::with_capacity(acts.len().min(cap));
+    for act in acts.drain(..) {
+        if clean.len() >= cap {
+            break;
+        }
+        let d = act.to_dsl();
+        // Allow up to 3 identical scrolls/keys, but break any 1-op or 2-op click/wait cycle.
+        let n = dsls.len();
+        let is_click_or_wait = matches!(
+            act,
+            Action::Click { .. }
+                | Action::DoubleClick { .. }
+                | Action::RightClick { .. }
+                | Action::Wait { .. }
+        );
+        if is_click_or_wait {
+            let repeat_1 = n >= 2 && dsls[n - 1] == d && dsls[n - 2] == d;
+            let repeat_2 =
+                n >= 4 && dsls[n - 2] == d && dsls[n - 4] == d && dsls[n - 1] == dsls[n - 3];
+            if repeat_1 || repeat_2 {
+                break;
+            }
+        }
+        dsls.push(d);
+        clean.push(act);
+    }
+    clean
+}
+
+pub fn parse_dsl_tool_calls(raw: &str, hud: &[HudTarget]) -> Vec<PlannerTool> {
+    let mut out = Vec::new();
+    let mut actions = Vec::new();
+    let flush_actions = |acts: &mut Vec<Action>, out: &mut Vec<PlannerTool>| {
+        if !acts.is_empty() {
+            let safe = sanitize_degenerated_ops(std::mem::take(acts));
+            if !safe.is_empty() {
+                out.push(PlannerTool::RawActions {
+                    actions: safe,
+                    plan: None,
+                });
+            }
+        }
+    };
+    for raw_line in raw.lines() {
+        let mut l = raw_line
+            .trim()
+            .trim_start_matches(['-', '*'])
+            .trim()
+            .trim_matches('`');
+        if l.is_empty() {
+            continue;
+        }
+        // Compact VLMs often emit `<op> NEXT <remaining>` on a single line; split
+        // off the trailing `NEXT` clause cleanly so multi-step chaining never drops.
+        let mut inline_next: Option<&str> = None;
+        let upper = l.to_ascii_uppercase();
+        if !upper.starts_with("NEXT")
+            && !upper.starts_with("SAY ")
+            && !upper.starts_with("T ")
+            && !upper.starts_with("PLAN ")
+            && !upper.starts_with("MEMO ")
+            && let Some(pos) = l.find(" NEXT ")
+        {
+            inline_next = Some(l[pos + 6..].trim());
+            l = l[..pos].trim();
+        }
+        let in_say = actions.is_empty() && matches!(out.last(), Some(PlannerTool::Say { .. }));
+        let (raw_verb, rest) = match l.split_once(char::is_whitespace) {
+            Some((v, r)) => (v.trim_end_matches(':'), r.trim()),
+            None => (l.trim_end_matches(':'), ""),
+        };
+        // Inside a multi-line SAY block (e.g. prose/table lines starting with
+        // "Launch window: ..." or "Next pass: ..."), only an uppercase DSL verb
+        // should terminate SAY and start a new tool call.
+        let verb = if in_say && raw_verb.bytes().any(|b| b.is_ascii_lowercase()) {
+            String::new()
+        } else {
+            raw_verb.to_ascii_uppercase()
+        };
+        match verb.as_str() {
+            "OPEN" if !rest.is_empty() => {
+                flush_actions(&mut actions, &mut out);
+                let url = rest
+                    .trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''))
+                    .to_string();
+                out.push(PlannerTool::OpenUrl { url, browser: None });
+            }
+            "APP" | "LAUNCH" if !rest.is_empty() => {
+                flush_actions(&mut actions, &mut out);
+                out.push(PlannerTool::SwitchOrLaunch {
+                    app: rest
+                        .trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''))
+                        .to_string(),
+                    window_id: None,
+                });
+            }
+            "DESK" | "DESKTOP" if !rest.is_empty() => {
+                flush_actions(&mut actions, &mut out);
+                out.push(PlannerTool::SwitchDesktop {
+                    target: rest.to_ascii_lowercase(),
+                });
+            }
+            "CMD" if !rest.is_empty() => {
+                flush_actions(&mut actions, &mut out);
+                out.push(PlannerTool::RunCmd {
+                    cmd: rest.to_string(),
+                });
+            }
+            "SAY" if !rest.is_empty() => {
+                flush_actions(&mut actions, &mut out);
+                out.push(PlannerTool::Say {
+                    text: rest.to_string(),
+                });
+            }
+            "NOOP" => {
+                flush_actions(&mut actions, &mut out);
+                out.push(PlannerTool::Noop);
+            }
+            "MEMO" | "PLAN" => {
+                // Cross-step memory / plan checklist extracted separately.
+            }
+            "NEXT" => {
+                flush_actions(&mut actions, &mut out);
+                let has_nav = out.iter().any(|t| {
+                    matches!(
+                        t,
+                        PlannerTool::OpenUrl { .. }
+                            | PlannerTool::SwitchOrLaunch { .. }
+                            | PlannerTool::SwitchDesktop { .. }
+                    )
+                });
+                out.push(PlannerTool::Continue {
+                    wait_ms: if has_nav { 1500 } else { 500 },
+                    note: (!rest.is_empty())
+                        .then(|| rest.trim_matches(|c| matches!(c, '<' | '>')).to_string()),
+                });
+            }
+            _ => {
+                if let Some(act) = resolve_hud_op(l, hud) {
+                    actions.push(act);
+                } else if actions.is_empty()
+                    && let Some(PlannerTool::Say { text }) = out.last_mut()
+                {
+                    // Preserve multi-line SAY continuations (e.g. Markdown tables/lists).
+                    text.push('\n');
+                    text.push_str(l);
+                }
+            }
+        }
+        if let Some(next_rest) = inline_next {
+            flush_actions(&mut actions, &mut out);
+            let has_nav = out.iter().any(|t| {
+                matches!(
+                    t,
+                    PlannerTool::OpenUrl { .. }
+                        | PlannerTool::SwitchOrLaunch { .. }
+                        | PlannerTool::SwitchDesktop { .. }
+                )
+            });
+            out.push(PlannerTool::Continue {
+                wait_ms: if has_nav { 1500 } else { 500 },
+                note: (!next_rest.is_empty()).then(|| {
+                    next_rest
+                        .trim_matches(|c| matches!(c, '<' | '>'))
+                        .to_string()
+                }),
+            });
+        }
+    }
+    flush_actions(&mut actions, &mut out);
+    out
 }
 
 fn resolve_hud_op(line: &str, hud: &[HudTarget]) -> Option<Action> {
@@ -147,7 +537,7 @@ fn resolve_hud_op(line: &str, hud: &[HudTarget]) -> Option<Action> {
     if trimmed.is_empty() {
         return None;
     }
-    // 1. Direct HUD `#id` reference (`C #14`, `D #14`, `R #14`, `M #14`, `click #14`).
+    // HUD `#id` target reference.
     if let Some((verb, rest)) = trimmed.split_once(char::is_whitespace)
         && let Some(id_str) = rest.trim().strip_prefix('#')
         && let Ok(id) = id_str.trim().parse::<usize>()
@@ -161,12 +551,10 @@ fn resolve_hud_op(line: &str, hud: &[HudTarget]) -> Option<Action> {
             _ => None,
         };
     }
-    // 2. Canonical DSL line (`C 185 530`, `G 100 200 300 400`, `T hello`, `K Enter`).
     if let Ok(Some(act)) = Action::parse_line(trimmed) {
         return Some(act);
     }
-    // 3. Relaxed LLM variants: `C 185, 530`, `C (185, 530)`, `click 185 530`, `drag 100,200,300,400`,
-    //    `type hello`, `key PrimaryMod+t`, `wait 200`, `scroll 0 -5`.
+    // Relaxed verb syntax fallback (`click 100 200`, `C 100, 200`, etc.).
     let (verb_raw, rest_raw) = trimmed.split_once(|c: char| c.is_whitespace() || c == '(')?;
     let verb = verb_raw.trim().to_ascii_lowercase();
     let rest = rest_raw.trim();
@@ -266,8 +654,7 @@ fn resolve_hud_op(line: &str, hud: &[HudTarget]) -> Option<Action> {
     None
 }
 
-/// Last-resort salvage when JSON structure is destroyed beyond repair:
-/// extracts any valid quoted DSL ops (`"C 185 530"`, `"K Enter"`) or explicit `https://` URLs.
+/// Extracts quoted DSL ops or `open_url` targets when JSON parsing fails.
 fn salvage_ops_from_mangled(raw: &str, hud: &[HudTarget]) -> Vec<PlannerTool> {
     let mut actions = Vec::new();
     let bytes = raw.as_bytes();
@@ -289,8 +676,7 @@ fn salvage_ops_from_mangled(raw: &str, hud: &[HudTarget]) -> Vec<PlannerTool> {
             }
             if j > start && j - start <= 96 {
                 let candidate = &raw[start..j];
-                // Only salvage unambiguous canonical DSL verbs (`C `, `D `, `R `, `G `, `K `, `W `, `S `, `T `)
-                // so prose sentences don't accidentally trigger actions.
+                // Require canonical single-letter verb + space so prose isn't parsed as ops.
                 let first = candidate.as_bytes()[0];
                 let second = candidate.as_bytes().get(1).copied();
                 if matches!(first, b'C' | b'D' | b'R' | b'G' | b'K' | b'W' | b'S' | b'T')
@@ -311,12 +697,77 @@ fn salvage_ops_from_mangled(raw: &str, hud: &[HudTarget]) -> Vec<PlannerTool> {
             plan: Some("salvaged ops".into()),
         }];
     }
+    // Recover mixed tool/ops envelopes such as `{"ops":["open_url","url":"https://..."]}`.
+    let lower = raw.to_ascii_lowercase();
+    if (lower.contains("open_url") || lower.contains("goto_url"))
+        && let Some(start) = raw.find("https://").or_else(|| raw.find("http://"))
+    {
+        let tail = &raw[start..];
+        let end = tail
+            .find(['"', '\'', ' ', ',', ']', '}', '\n', '\r'])
+            .unwrap_or(tail.len());
+        let url = tail[..end].trim();
+        if url.len() > 8 {
+            return vec![PlannerTool::OpenUrl {
+                url: url.to_string(),
+                browser: None,
+            }];
+        }
+    }
     Vec::new()
 }
 
-/// Extract optional cross-step `"memo"` string from a raw JSON tool response
-/// so information read in one app/tab (e.g. an email body) carries forward cleanly.
+/// Extracts optional cross-step `"plan"` text from a JSON response or `PLAN <text>` DSL line.
+pub fn extract_step_plan(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let l = line
+            .trim()
+            .trim_start_matches(['-', '*'])
+            .trim()
+            .trim_matches('`');
+        if let Some((verb, rest)) = l.split_once(char::is_whitespace)
+            && verb.trim_end_matches(':').eq_ignore_ascii_case("PLAN")
+        {
+            let p = rest.trim();
+            if !p.is_empty() {
+                return Some(p.chars().take(400).collect::<String>());
+            }
+        }
+    }
+    let pick = |v: &Value| {
+        v["plan"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(400).collect::<String>())
+    };
+    for val in json_repair::parse_repaired_values(raw) {
+        if let Value::Object(_) = &val
+            && let Some(p) = pick(&val)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Extracts optional cross-step `"memo"` text from a JSON response or `MEMO <text>` DSL line.
 pub fn extract_step_memo(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let l = line
+            .trim()
+            .trim_start_matches(['-', '*'])
+            .trim()
+            .trim_matches('`');
+        if let Some((verb, rest)) = l.split_once(char::is_whitespace)
+            && verb.trim_end_matches(':').eq_ignore_ascii_case("MEMO")
+        {
+            let m = rest.trim();
+            if !m.is_empty() {
+                return Some(m.chars().take(600).collect::<String>());
+            }
+        }
+    }
     let pick = |v: &Value| {
         v["memo"]
             .as_str()
@@ -360,8 +811,7 @@ fn is_terminal_next(s: &str) -> bool {
         )
 }
 
-/// Expand either a single JSON object (including compact `{"plan","ops","next","say"}`
-/// envelopes) or a JSON array of tool objects into [`PlannerTool`] steps.
+/// Expands one JSON tool object or array of tool objects into [`PlannerTool`] items.
 fn parse_value_tools(val: &Value, hud: &[HudTarget]) -> Vec<PlannerTool> {
     let items: Vec<&Value> = match val {
         Value::Array(arr) => arr.iter().collect(),
@@ -371,7 +821,6 @@ fn parse_value_tools(val: &Value, hud: &[HudTarget]) -> Vec<PlannerTool> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let mut had_nav_tool = false;
-        // Support compact token-efficient envelope: `ops` (or alias `actions` / scalar `op` / `ops`).
         let ops_val = if !item["ops"].is_null() {
             Some(&item["ops"])
         } else if !item["actions"].is_null() {
@@ -429,8 +878,6 @@ fn parse_value_tools(val: &Value, hud: &[HudTarget]) -> Vec<PlannerTool> {
                 });
             }
         }
-        // Also honor `"tool"` even when the model included `"ops":[]` alongside `"tool":"say"` / `"open_url"`,
-        // including nested `"tool":{"tool":"say","text":"..."}` objects emitted by some models.
         let parsed_tool = parse_one(item, hud).or_else(|| {
             item["tool"]
                 .is_object()
@@ -443,7 +890,6 @@ fn parse_value_tools(val: &Value, hud: &[HudTarget]) -> Vec<PlannerTool> {
                 PlannerTool::OpenUrl { .. }
                     | PlannerTool::SwitchOrLaunch { .. }
                     | PlannerTool::SwitchDesktop { .. }
-                    | PlannerTool::Search { .. }
             );
             out.push(tool);
         }
@@ -457,8 +903,6 @@ fn parse_value_tools(val: &Value, hud: &[HudTarget]) -> Vec<PlannerTool> {
                 text: s.to_string(),
             });
         }
-        // Honor `"next"` on ANY object (`ops`, `open_url`, `switch_or_launch`, `search`, etc.)
-        // while ignoring terminal sentinel strings like `"done"` or `"none"`.
         let next_note_owned: Option<String> = match &item["next"] {
             Value::String(s) => {
                 let t = s.trim();
@@ -605,14 +1049,6 @@ fn parse_one(v: &Value, hud: &[HudTarget]) -> Option<PlannerTool> {
                 .map(str::to_string);
             (!url.is_empty()).then_some(PlannerTool::OpenUrl { url, browser })
         }
-        "search" => {
-            let query = v["query"].as_str()?.trim().to_string();
-            let engine = v["engine"]
-                .as_str()
-                .unwrap_or("google")
-                .to_ascii_lowercase();
-            (!query.is_empty()).then_some(PlannerTool::Search { query, engine })
-        }
         "open_launcher" | "launcher" => Some(PlannerTool::OpenLauncher),
         "key" | "hotkey" | "press" => {
             let chord = if let Some(s) = v["chord"].as_str().or_else(|| v["key"].as_str()) {
@@ -685,9 +1121,83 @@ fn parse_one(v: &Value, hud: &[HudTarget]) -> Option<PlannerTool> {
                 .to_string();
             (!text.is_empty()).then_some(PlannerTool::Say { text })
         }
-        "aside" | "noop" | "none" | "done" => Some(PlannerTool::Aside),
+        "noop" | "aside" | "none" | "done" => Some(PlannerTool::Noop),
         _ => None,
     }
+}
+
+/// High-level verdict emitted by the Master Control Supervisor when the fast Actor stalls.
+/// Strictly strategic (no raw click coordinates or executable commands).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorDecision {
+    Guide,
+    Stop,
+    AskUser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorVerdict {
+    pub diagnosis: String,
+    pub decision: SupervisorDecision,
+    pub guidance: String,
+    pub avoid: Vec<String>,
+    pub user_message: Option<String>,
+}
+
+/// Parse a structured JSON verdict from the Master Control Supervisor, tolerating
+/// markdown fences or minor LLM JSON glitches.
+pub fn parse_supervisor_verdict(raw: &str) -> Option<SupervisorVerdict> {
+    let val = json_repair::parse_repaired(raw)?;
+    let obj = val.as_object()?;
+    let diagnosis = obj
+        .get("diagnosis")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let dec_str = obj
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("guide")
+        .trim()
+        .to_ascii_lowercase();
+    let decision = match dec_str.as_str() {
+        "stop" | "abort" | "halt" | "done" => SupervisorDecision::Stop,
+        "ask_user" | "ask" | "handoff" | "confirm" => SupervisorDecision::AskUser,
+        _ => SupervisorDecision::Guide,
+    };
+    let guidance = obj
+        .get("guidance")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let avoid = obj
+        .get("avoid")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+    let user_message = obj
+        .get("user_message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if diagnosis.is_empty() && guidance.is_empty() && user_message.is_none() {
+        return None;
+    }
+    Some(SupervisorVerdict {
+        diagnosis,
+        decision,
+        guidance,
+        avoid,
+        user_message,
+    })
 }
 
 /// Convert a simple scroll direction into a Superfluid DSL action.
@@ -765,6 +1275,55 @@ mod tests {
                 y2: 500
             }
         );
+
+        let verdict = parse_supervisor_verdict(
+            r#"```json
+            {"diagnosis":"Actor keeps clicking a decoy button.","decision":"guide","guidance":"Read the fine print below and interact with the real control.","avoid":["large green decoy"],"user_message":""}
+            ```"#,
+        )
+        .expect("supervisor verdict parsed");
+        assert_eq!(verdict.decision, SupervisorDecision::Guide);
+        assert_eq!(verdict.avoid, vec!["large green decoy"]);
+        assert!(verdict.user_message.is_none());
+
+        let dsl = parse_tool_calls("OPEN https://example.com/search?a=1&b=2\nNEXT verify loaded")
+            .expect("dsl parsed");
+        assert_eq!(
+            dsl,
+            vec![
+                PlannerTool::OpenUrl {
+                    url: "https://example.com/search?a=1&b=2".into(),
+                    browser: None,
+                },
+                PlannerTool::Continue {
+                    wait_ms: 1500,
+                    note: Some("verify loaded".into()),
+                },
+            ]
+        );
+        // Inline `C x y NEXT ...` on a single line must preserve both click and continuation.
+        let inline_dsl =
+            parse_tool_calls("C 680 600 NEXT Start the game.").expect("inline dsl parsed");
+        assert_eq!(inline_dsl.len(), 2);
+        assert!(matches!(
+            &inline_dsl[0],
+            PlannerTool::RawActions { actions, .. }
+                if actions.len() == 1 && actions[0].to_dsl() == "C 680 600"
+        ));
+        assert!(matches!(
+            &inline_dsl[1],
+            PlannerTool::Continue { note: Some(n), .. } if n == "Start the game."
+        ));
+        // Trailing colons (`PLAN:`, `MEMO:`, `NEXT:`) emitted by VLMs must parse cleanly.
+        let colon_dsl =
+            "PLAN: 1. Open site 2. Scroll\nMEMO: foo, bar\nC 500 500\nS 0 -5\nNEXT: Keep scrolling";
+        let parsed_colon = parse_tool_calls(colon_dsl).expect("colon dsl parsed");
+        assert_eq!(parsed_colon.len(), 2);
+        assert_eq!(
+            extract_step_plan(colon_dsl).as_deref(),
+            Some("1. Open site 2. Scroll")
+        );
+        assert_eq!(extract_step_memo(colon_dsl).as_deref(), Some("foo, bar"));
 
         // Truncated JSON array recovery (e.g. hit maxOutputTokens mid-diagram).
         let truncated = parse_tool_calls(
@@ -983,6 +1542,10 @@ mod tests {
                 r#"{"tool":"open_url","url":"https://keep.google.com","next":{"plan":"paste memo","ops":["C 400 200"]}}"#,
             ),
             ("extra_trailing_braces", r#"{"ops":["C 185 530"]}}}}"#),
+            (
+                "mixed_ops_open_url",
+                r#"{"ops":["open_url","url":"https://rdxp.net"],"plan":"Navigating to rdxp.net"}"#,
+            ),
             // Catastrophically broken JSON -> last-resort op salvage
             (
                 "catastrophic_mangled",
@@ -1098,5 +1661,86 @@ mod tests {
             elapsed_ms,
             (elapsed_ms * 1000.0) / (cases.len() + TRIALS) as f64
         );
+    }
+
+    #[test]
+    fn streaming_json_ops_emits_before_eof() {
+        let hud = vec![HudTarget {
+            id: 14,
+            role: "btn",
+            rect: [750, 490, 780, 506],
+            cx: 764,
+            cy: 498,
+        }];
+        let mut p = StreamingJsonOpsParser::new();
+        // Chunk 1: partial key + first op still open
+        assert!(p.push(r#"{"plan":"Draw","ops":["K"#, &hud).is_empty());
+        // Chunk 2: closes "K r" with comma AND starts second op (ending with its closing quote)
+        let a1 = p.push(r#" r","G 120 350 260 450""#, &hud);
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0].to_dsl(), "K r");
+        // Chunk 3: comma arrives -> emits Drag immediately before EOF, then #14 and escaped T
+        let a2 = p.push(r#","C #14","T hello \"world\""],"next":"Server"}"#, &hud);
+        assert_eq!(a2.len(), 3);
+        assert_eq!(a2[0].to_dsl(), "G 120 350 260 450");
+        assert_eq!(a2[1].to_dsl(), "C 764 498");
+        assert_eq!(a2[2].to_dsl(), "T hello \"world\"");
+        assert_eq!(p.emitted_count(), 4);
+
+        // Byte-by-byte stream with brace-wrapped op and markdown fence
+        let mut p2 = StreamingJsonOpsParser::new();
+        let stream =
+            "```json\n{\"plan\":\"click ops\",\"ops\":[{\"C 185 530\"}, \"K Enter\"]}\n```";
+        let mut collected = Vec::new();
+        for ch in stream.chars() {
+            let s = ch.to_string();
+            collected.extend(p2.push(&s, &hud));
+        }
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].to_dsl(), "C 185 530");
+        assert_eq!(collected[1].to_dsl(), "K Enter");
+
+        // Structured object inside ops aborts cleanly without dropping post-EOF handling
+        let mut p3 = StreamingJsonOpsParser::new();
+        let a3 = p3.push(r#"{"ops":["K r",{"tool":"click","x":10,"y":20}]}"#, &hud);
+        assert_eq!(a3.len(), 1);
+        assert_eq!(a3[0].to_dsl(), "K r");
+    }
+
+    #[test]
+    fn dsl_parser_preserves_mixed_case_verb_words_inside_multiline_say() {
+        let raw =
+            "SAY Summary:\nLaunch window: 09:00 UTC\nOpen slots: 4\nNext pass: 14:00 UTC\nNOOP";
+        let tools = parse_dsl_tool_calls(raw, &[]);
+        assert_eq!(tools.len(), 2);
+        match &tools[0] {
+            PlannerTool::Say { text } => {
+                assert!(text.contains("Launch window: 09:00 UTC"));
+                assert!(text.contains("Open slots: 4"));
+                assert!(text.contains("Next pass: 14:00 UTC"));
+            }
+            other => panic!("expected Say, got {other:?}"),
+        }
+        assert_eq!(tools[1], PlannerTool::Noop);
+    }
+
+    #[test]
+    fn dsl_parser_truncates_degenerated_click_wait_repetition_loops() {
+        let mut raw = String::new();
+        for _ in 0..72 {
+            raw.push_str("C 500 740\nW 1000\n");
+        }
+        let tools = parse_dsl_tool_calls(&raw, &[]);
+        assert_eq!(tools.len(), 1);
+        match &tools[0] {
+            PlannerTool::RawActions { actions, .. } => {
+                assert!(
+                    actions.len() <= 4,
+                    "expected cycle breaker to truncate 144-op loop, got {} ops",
+                    actions.len()
+                );
+            }
+            other => panic!("expected RawActions, got {other:?}"),
+        }
     }
 }

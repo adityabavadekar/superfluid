@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 574" font-family="DejaVu Sans, sans-serif"><rect width="980" height="574" fill="#f5f8fc"/>
+<rect y="0" width="980" height="44" fill="#dbeafe"/>
+<text x="20" y="28" fill="#172b48" font-size="17" font-weight="700" text-anchor="start">Gemini</text>
+<text x="420" y="28" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">Samples</text>
+<text x="803" y="28" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">P50</text>
+<text x="956" y="28" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">P95</text>
+<text x="20" y="72" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">3.1 Flash Lite preview</text>
+<text x="420" y="72" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">108</text>
+<rect x="450" y="56" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="56" width="40.914" height="17" rx="3" fill="#087769"/>
+<text x="803" y="72" fill="#076759" font-size="17" font-weight="700" text-anchor="end">1.80 s</text>
+<text x="956" y="72" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">5.60 s</text>
+<text x="20" y="106" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">3.1 Flash Lite</text>
+<text x="420" y="106" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">436</text>
+<rect x="450" y="90" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="90" width="44.068" height="17" rx="3" fill="#087769"/>
+<text x="803" y="106" fill="#076759" font-size="17" font-weight="700" text-anchor="end">1.94 s</text>
+<text x="956" y="106" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">4.28 s</text>
+<text x="20" y="140" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">2.5 Flash</text>
+<text x="420" y="140" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">399</text>
+<rect x="450" y="124" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="124" width="52.227" height="17" rx="3" fill="#087769"/>
+<text x="803" y="140" fill="#076759" font-size="17" font-weight="700" text-anchor="end">2.30 s</text>
+<text x="956" y="140" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">6.38 s</text>
+<text x="20" y="174" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">2.5 Flash Lite</text>
+<text x="420" y="174" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">10</text>
+<rect x="450" y="158" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="158" width="80.382" height="17" rx="3" fill="#087769"/>
+<text x="803" y="174" fill="#076759" font-size="17" font-weight="700" text-anchor="end">3.54 s</text>
+<text x="956" y="174" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">4.45 s</text>
+<rect y="186" width="980" height="44" fill="#dbeafe"/>
+<text x="20" y="214" fill="#172b48" font-size="17" font-weight="700" text-anchor="start">Remote Tesla T4</text>
+<text x="420" y="214" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">Samples</text>
+<text x="803" y="214" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">P50</text>
+<text x="956" y="214" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">P95</text>
+<text x="20" y="258" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">Qwen3-VL-2B</text>
+<text x="420" y="258" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">3</text>
+<rect x="450" y="242" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="242" width="64.818" height="17" rx="3" fill="#087769"/>
+<text x="803" y="258" fill="#076759" font-size="17" font-weight="700" text-anchor="end">2.86 s</text>
+<text x="956" y="258" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">3.60 s</text>
+<text x="20" y="292" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">Qwen3-VL-4B</text>
+<text x="420" y="292" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">188</text>
+<rect x="450" y="276" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="276" width="79.341" height="17" rx="3" fill="#087769"/>
+<text x="803" y="292" fill="#076759" font-size="17" font-weight="700" text-anchor="end">3.50 s</text>
+<text x="956" y="292" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">8.24 s</text>
+<text x="20" y="326" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">Qwen3-VL-8B</text>
+<text x="420" y="326" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">74</text>
+<rect x="450" y="310" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="310" width="139.431" height="17" rx="3" fill="#087769"/>
+<text x="803" y="326" fill="#076759" font-size="17" font-weight="700" text-anchor="end">6.15 s</text>
+<text x="956" y="326" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">13.98 s</text>
+<text x="20" y="360" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">Qwen3.5-9B</text>
+<text x="420" y="360" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">10</text>
+<rect x="450" y="344" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="344" width="202.216" height="17" rx="3" fill="#087769"/>
+<text x="803" y="360" fill="#076759" font-size="17" font-weight="700" text-anchor="end">8.92 s</text>
+<text x="956" y="360" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">9.71 s</text>
+<text x="20" y="394" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">UI-TARS-1.5-7B</text>
+<text x="420" y="394" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">10</text>
+<rect x="450" y="378" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="378" width="210.000" height="17" rx="3" fill="#087769"/>
+<text x="803" y="394" fill="#076759" font-size="17" font-weight="700" text-anchor="end">9.26 s</text>
+<text x="956" y="394" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">11.93 s</text>
+<rect y="406" width="980" height="44" fill="#dbeafe"/>
+<text x="20" y="434" fill="#172b48" font-size="17" font-weight="700" text-anchor="start">Text models and unlabeled calls</text>
+<text x="420" y="434" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">Samples</text>
+<text x="803" y="434" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">P50</text>
+<text x="956" y="434" fill="#172b48" font-size="17" font-weight="700" text-anchor="end">P95</text>
+<text x="20" y="478" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">GPT-OSS 120B</text>
+<text x="420" y="478" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">13</text>
+<rect x="450" y="462" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="462" width="9.071" height="17" rx="3" fill="#087769"/>
+<text x="803" y="478" fill="#076759" font-size="17" font-weight="700" text-anchor="end">400.00 ms</text>
+<text x="956" y="478" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">13.61 s</text>
+<text x="20" y="512" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">GPT-OSS 20B</text>
+<text x="420" y="512" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">4</text>
+<rect x="450" y="496" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="496" width="13.144" height="17" rx="3" fill="#087769"/>
+<text x="803" y="512" fill="#076759" font-size="17" font-weight="700" text-anchor="end">579.60 ms</text>
+<text x="956" y="512" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">1.01 s</text>
+<text x="20" y="546" fill="#172b48" font-size="17" font-weight="400" text-anchor="start">Model name unavailable</text>
+<text x="420" y="546" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">17</text>
+<rect x="450" y="530" width="210" height="17" rx="4" fill="#e0e8ef"/><rect x="450" y="530" width="19.857" height="17" rx="3" fill="#087769"/>
+<text x="803" y="546" fill="#076759" font-size="17" font-weight="700" text-anchor="end">875.60 ms</text>
+<text x="956" y="546" fill="#172b48" font-size="17" font-weight="400" text-anchor="end">3.67 s</text>
+</svg>

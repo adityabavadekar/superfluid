@@ -22,6 +22,25 @@ const SCALES: &[f32] = &[0.75, 0.85, 0.94, 1.0, 1.06, 1.18, 1.33];
 pub struct ScreenNote {
     pub prompt: String,
     pub actions: Vec<String>,
+    /// True when the action produced a confirmed screen/app effect; false when
+    /// the screen stayed visually unchanged (click miss / no-op).
+    pub had_effect: bool,
+}
+
+/// Convert raw DSL op like `C 750 490` into natural English so greedy VLMs do
+/// not accidentally parrot raw coordinate syntax from context warnings.
+fn describe_action_safely(dsl: &str) -> String {
+    let parts: Vec<&str> = dsl.split_whitespace().collect();
+    match parts.as_slice() {
+        ["C", x, y] => format!("click at ({x}, {y})"),
+        ["D", x, y] => format!("double-click at ({x}, {y})"),
+        ["R", x, y] => format!("right-click at ({x}, {y})"),
+        ["M", x, y] => format!("hover at ({x}, {y})"),
+        ["K", chord] => format!("key {chord}"),
+        ["S", dx, dy] => format!("scroll ({dx}, {dy})"),
+        ["T", ..] => "typed text".into(),
+        _ => dsl.to_string(),
+    }
 }
 
 /// One remembered screen state in the server's LRU visual cache.
@@ -67,13 +86,29 @@ impl ScreenCacheHit {
             self.app_hint
         );
         if !self.notes.is_empty() && self.similarity >= 0.90 && self.hamming <= 6 {
-            s.push_str("\nprior_actions_on_this_screen:");
-            for n in self.notes.iter().rev().take(4) {
-                s.push_str(&format!(
-                    "\n  - \"{}\" -> [{}]",
-                    n.prompt,
-                    n.actions.join(", ")
-                ));
+            let failed: Vec<&ScreenNote> = self
+                .notes
+                .iter()
+                .rev()
+                .filter(|n| !n.had_effect)
+                .take(3)
+                .collect();
+            if !failed.is_empty() {
+                s.push_str(
+                    "\nfailed_no_effect_attempts_on_this_screen (DO NOT repeat these coordinates):",
+                );
+                for n in failed {
+                    let desc = n
+                        .actions
+                        .iter()
+                        .map(|a| describe_action_safely(a))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    s.push_str(&format!(
+                        "\n  - \"{}\" -> {desc} had NO visual effect",
+                        n.prompt
+                    ));
+                }
             }
         }
         s
@@ -188,15 +223,33 @@ impl ScreenCache {
     }
 
     /// Attach a successful prompt/action note to a cached screen ID.
-    pub fn record_note(&mut self, screen_id: u64, prompt: String, actions: Vec<String>) {
+    pub fn record_note(
+        &mut self,
+        screen_id: u64,
+        prompt: String,
+        actions: Vec<String>,
+        had_effect: bool,
+    ) {
         if prompt.trim().is_empty() || actions.is_empty() {
             return;
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == screen_id) {
+            // Deduplicate identical repeated attempts so retries don't spam context.
+            if entry
+                .notes
+                .last()
+                .is_some_and(|last| last.actions == actions && last.had_effect == had_effect)
+            {
+                return;
+            }
             if entry.notes.len() >= 12 {
                 entry.notes.remove(0);
             }
-            entry.notes.push(ScreenNote { prompt, actions });
+            entry.notes.push(ScreenNote {
+                prompt,
+                actions,
+                had_effect,
+            });
         }
     }
 }
@@ -404,13 +457,16 @@ mod tests {
                 score: 0.9,
             }],
         );
-        cache.record_note(sid, "click accept".into(), vec!["C 500 500".into()]);
+        cache.record_note(sid, "click accept".into(), vec!["C 500 500".into()], false);
 
-        // Exact revisit hits immediately at 1.0x.
+        // Exact revisit hits immediately at 1.0x and warns against repeating a no-effect click.
         let hit1 = cache.lookup(&base).expect("exact cache hit");
         assert_eq!(hit1.screen_id, sid);
         assert!((hit1.estimated_scale - 1.0).abs() < 0.05);
         assert_eq!(hit1.notes.len(), 1);
+        let summary = hit1.context_summary();
+        assert!(summary.contains("DO NOT repeat"));
+        assert!(!summary.contains("C 500 500"));
 
         // Scaled 1.18x revisit still matches and estimates scale > 1.05.
         let scaled = make_pattern(1.18);

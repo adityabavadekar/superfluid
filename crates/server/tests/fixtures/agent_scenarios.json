@@ -1,0 +1,156 @@
+{
+  "description": "Offline deterministic multi-step regression dataset covering historical parser, chaining, viewport, memo, and continuation edge cases ($0, <20ms).",
+  "scenarios": [
+    {
+      "id": "step1_open_without_next_on_multipart_goal",
+      "goal": "open booking site and find AC sleeper buses from Pune to Bengaluru and select cheapest lower berth",
+      "steps": [
+        {
+          "model_output": "OPEN https://example.com",
+          "expect_continue": true
+        }
+      ]
+    },
+    {
+      "id": "step1_simple_open_stops_cleanly",
+      "goal": "open example",
+      "steps": [
+        {
+          "model_output": "OPEN https://example.com",
+          "expect_continue": false
+        }
+      ]
+    },
+    {
+      "id": "trailing_colons_plan_memo_next",
+      "goal": "open portfolio check github repos copy top 5 and message",
+      "steps": [
+        {
+          "model_output": "PLAN: 1. Open portfolio 2. Open repos 3. Save memo\nMEMO: repo-a, repo-b, repo-c\nC 500 500\nS 0 -5\nNEXT: Keep scrolling repos",
+          "expect_continue": true,
+          "expect_dsl": ["C 500 500", "S 0 -5"],
+          "expect_plan_contains": "Open repos",
+          "expect_memo_contains": "repo-a, repo-b"
+        }
+      ]
+    },
+    {
+      "id": "inline_next_on_single_line_click",
+      "goal": "complete multi-level speedrun on this page",
+      "steps": [
+        {
+          "model_output": "C 680 600 NEXT Start level 1",
+          "expect_continue": true,
+          "expect_dsl": ["C 680 600"]
+        }
+      ]
+    },
+    {
+      "id": "plan_containing_word_next_does_not_split_prematurely",
+      "goal": "open site click next page and finish form",
+      "steps": [
+        {
+          "model_output": "PLAN 1. Open site NEXT click tab\nOPEN https://example.com\nNEXT inspect page",
+          "expect_continue": true,
+          "expect_plan_contains": "Open site"
+        }
+      ]
+    },
+    {
+      "id": "compact_vlm_drops_next_mid_active_plan",
+      "goal": "open portfolio check top 5 projects and submit form",
+      "steps": [
+        {
+          "model_output": "PLAN 1. Open site 2. Click profile 3. Read repos\nOPEN https://example.com\nNEXT click profile link",
+          "expect_continue": true
+        },
+        {
+          "model_output": "C 211 545",
+          "expect_continue": true,
+          "expect_dsl": ["C 211 545"]
+        },
+        {
+          "model_output": "SAY Done, submitted your message.",
+          "expect_continue": false,
+          "expect_say": true
+        }
+      ]
+    },
+    {
+      "id": "say_narration_while_acting_never_breaks_chain",
+      "goal": "open site dismiss modal and search routes",
+      "steps": [
+        {
+          "model_output": "PLAN 1. Dismiss modal 2. Search\nSAY Dismissing the modal first.\nC 519 924",
+          "expect_continue": true,
+          "expect_say": true,
+          "expect_dsl": ["C 519 924"]
+        }
+      ]
+    },
+    {
+      "id": "say_question_alone_pauses_cleanly_for_user",
+      "goal": "find cheapest option and confirm before booking",
+      "steps": [
+        {
+          "model_output": "PLAN 1. Find options 2. Confirm\nC 420 510\nNEXT check price",
+          "expect_continue": true
+        },
+        {
+          "model_output": "SAY Found cheapest AC sleeper at 1199 INR. Should I select lower berth?",
+          "expect_continue": false,
+          "expect_say": true
+        }
+      ]
+    },
+    {
+      "id": "viewport_zoom_only_step_never_drops_chain",
+      "goal": "dismiss clipped dialog and fill form",
+      "steps": [
+        {
+          "model_output": "OPEN https://example.com\nNEXT dismiss dialog",
+          "expect_continue": true
+        },
+        {
+          "model_output": "K PrimaryMod+minus",
+          "expect_continue": true,
+          "expect_dsl": ["K PrimaryMod+minus"],
+          "expect_viewport_contains": "zoomed out (-1 steps"
+        }
+      ]
+    },
+    {
+      "id": "deep_scroll_tracks_progress_until_at_bottom",
+      "goal": "scroll to footer and find contact form",
+      "steps": [
+        {
+          "model_output": "S 0 -8\nNEXT keep scrolling",
+          "visual_moved": true,
+          "expect_continue": true,
+          "expect_viewport_contains": "more content below",
+          "forbid_viewport_contains": "K PrimaryMod+"
+        },
+        {
+          "model_output": "S 0 -8\nNEXT check footer",
+          "visual_moved": false,
+          "expect_continue": true,
+          "expect_viewport_contains": "AT BOTTOM"
+        }
+      ]
+    },
+    {
+      "id": "explicit_noop_terminates_active_plan_cleanly",
+      "goal": "verify results are loaded on screen",
+      "steps": [
+        {
+          "model_output": "PLAN 1. Click search 2. Verify\nC 300 400\nNEXT verify loaded",
+          "expect_continue": true
+        },
+        {
+          "model_output": "NOOP",
+          "expect_continue": false
+        }
+      ]
+    }
+  ]
+}

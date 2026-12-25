@@ -94,12 +94,18 @@ impl GateReport {
 }
 
 /// Zero-allocation, zero-warmup dense `320x180` luma frame gate.
+///
+/// Important invariant: [`Self::evaluate`] NEVER updates the transmitted
+/// baseline (`sent`). Callers MUST call [`Self::commit_sent`] only after the
+/// encoded frame is actually transmitted over WebRTC so dropped frames
+/// (`transport_busy`, `oversize`) never leave the server permanently stale.
 pub struct FrameGate {
     initialized: bool,
     track_cursor: bool,
     curr: Vec<u8>,
     sent: Vec<u8>,
     last_small_centroid: Option<(i32, i32)>,
+    pending_clear_centroid: bool,
 }
 
 impl Default for FrameGate {
@@ -121,10 +127,23 @@ impl FrameGate {
             curr: vec![0; GRID_LEN],
             sent: vec![0; GRID_LEN],
             last_small_centroid: None,
+            pending_clear_centroid: false,
+        }
+    }
+
+    /// Commit the most recently evaluated frame as successfully transmitted to the server.
+    /// Must only be invoked AFTER the frame is actually sent over the transport.
+    pub fn commit_sent(&mut self) {
+        self.sent.copy_from_slice(&self.curr);
+        self.initialized = true;
+        if self.pending_clear_centroid {
+            self.last_small_centroid = None;
+            self.pending_clear_centroid = false;
         }
     }
 
     /// Sample `640x360` BGRX at `2x2` density and decide whether to encode/send.
+    /// Does NOT advance the baseline; call [`Self::commit_sent`] after transmission.
     pub fn evaluate(&mut self, bgrx: &[u8], _now_ns: u64) -> GateReport {
         debug_assert_eq!(bgrx.len(), FRAME_W * FRAME_H * 4);
         for gy in Y_START..Y_END {
@@ -141,8 +160,7 @@ impl FrameGate {
         }
 
         if !self.initialized {
-            self.sent.copy_from_slice(&self.curr);
-            self.initialized = true;
+            self.pending_clear_centroid = true;
             return GateReport {
                 decision: GateDecision::Initial,
                 changed_tiles: TILE_COUNT as u16,
@@ -215,14 +233,13 @@ impl FrameGate {
 
         let decision = if changed_samples == 0 {
             self.last_small_centroid = None;
+            self.pending_clear_centroid = false;
             GateDecision::SkipIdentical
         } else if distributed || cursor_moved {
-            self.sent.copy_from_slice(&self.curr);
-            if distributed {
-                self.last_small_centroid = None;
-            }
+            self.pending_clear_centroid = distributed;
             GateDecision::Changed
         } else {
+            self.pending_clear_centroid = false;
             GateDecision::SkipAmbient
         };
 
@@ -256,6 +273,7 @@ mod tests {
         let mut gate = FrameGate::with_options(false);
         let mut buf = vec![24u8; FRAME_W * FRAME_H * 4];
         assert_eq!(gate.evaluate(&buf, 0).decision, GateDecision::Initial);
+        gate.commit_sent();
         assert_eq!(gate.evaluate(&buf, 1).decision, GateDecision::SkipIdentical);
 
         // Top-bar clock/status update -> ZERO warm-up skip!
@@ -275,10 +293,31 @@ mod tests {
     }
 
     #[test]
+    fn dropped_frame_does_not_advance_baseline() {
+        let mut gate = FrameGate::with_options(false);
+        let mut buf = vec![24u8; FRAME_W * FRAME_H * 4];
+        assert_eq!(gate.evaluate(&buf, 0).decision, GateDecision::Initial);
+        // Simulate transport_busy drop on initial frame -> still Initial on retry!
+        assert_eq!(gate.evaluate(&buf, 1).decision, GateDecision::Initial);
+        gate.commit_sent();
+        assert_eq!(gate.evaluate(&buf, 2).decision, GateDecision::SkipIdentical);
+
+        // Real UI change arrives, but transport drops it (no commit_sent).
+        paint_rect(&mut buf, 120, 80, 160, 100, 220);
+        assert_eq!(gate.evaluate(&buf, 3).decision, GateDecision::Changed);
+        // Next identical frame MUST still report Changed so server catches up!
+        assert_eq!(gate.evaluate(&buf, 4).decision, GateDecision::Changed);
+        gate.commit_sent();
+        // Only after confirmed send does identical frame skip cleanly.
+        assert_eq!(gate.evaluate(&buf, 5).decision, GateDecision::SkipIdentical);
+    }
+
+    #[test]
     fn tracks_tiny_8px_cursor_slow_and_fast_but_ignores_stationary_blink() {
         let mut gate = FrameGate::with_options(true);
         let mut buf = vec![24u8; FRAME_W * FRAME_H * 4];
         assert_eq!(gate.evaluate(&buf, 0).decision, GateDecision::Initial);
+        gate.commit_sent();
 
         // Stationary blink of a tiny 8x8 cursor at (200, 150).
         paint_rect(&mut buf, 200, 150, 8, 8, 240);
@@ -292,6 +331,7 @@ mod tests {
         paint_rect(&mut buf, 200, 150, 8, 8, 24);
         paint_rect(&mut buf, 204, 150, 8, 8, 240);
         assert_eq!(gate.evaluate(&buf, 4).decision, GateDecision::Changed);
+        gate.commit_sent();
 
         // Fast distant flick -> disjoint pair -> immediate Changed!
         paint_rect(&mut buf, 204, 150, 8, 8, 24);
@@ -304,6 +344,7 @@ mod tests {
         let mut gate = FrameGate::with_options(true);
         let mut buf = vec![20u8; FRAME_W * FRAME_H * 4];
         gate.evaluate(&buf, 0);
+        gate.commit_sent();
         paint_rect(&mut buf, 100, FRAME_H - 16, 300, 16, 200);
         assert_eq!(gate.evaluate(&buf, 1).decision, GateDecision::SkipIdentical);
     }

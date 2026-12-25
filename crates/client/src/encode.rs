@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use superfluid_protocol::{now_ns, wire};
 use turbojpeg::{Compressor, Image, Subsamp};
 
-const QUALITIES: [i32; 4] = [72, 62, 50, 38];
+const QUALITIES: [i32; 5] = [72, 62, 50, 38, 28];
+const FALLBACK_640_QUALITIES: [i32; 4] = [58, 42, 28, 18];
 const QUALITY_UP_BYTES: usize = 52_000;
 /// Crisp half-res (`2×2` box-filtered from `1920×1200`) JPEG dimensions sent over WebRTC.
 /// Preserves readable browser tabs & button labels while fitting inside a single 64 KiB packet.
@@ -62,6 +63,14 @@ impl Encoder {
             quality_idx: 0,
             gate: dedup.then(|| FrameGate::with_options(track_cursor)),
         })
+    }
+
+    /// Commit the most recently encoded frame into the dedup baseline AFTER
+    /// WebRTC transmission succeeds (prevents dropped frames from staling server).
+    pub fn commit_sent(&mut self) {
+        if let Some(g) = &mut self.gate {
+            g.commit_sent();
+        }
     }
 
     /// Fast area-averaged (`2×2` tap) BGRX downscale to `ENCODE_W×ENCODE_H` so small
@@ -173,10 +182,12 @@ impl Encoder {
 
         let mut len = 0;
         let mut chosen_idx = self.quality_idx;
+        let mut chosen_quality = QUALITIES[chosen_idx];
         let mut attempts = 0u8;
         for (idx, &quality) in QUALITIES.iter().enumerate().skip(self.quality_idx) {
             attempts += 1;
             chosen_idx = idx;
+            chosen_quality = quality;
             self.jpeg.set_quality(quality)?;
             len = self.jpeg.compress_to_slice(
                 Image {
@@ -192,6 +203,27 @@ impl Encoder {
                 break;
             }
         }
+        // Fall back to 640x360 if high-entropy 960x600 exceeds the 64 KiB wire cap.
+        if len + wire::HEADER > wire::MAX_MESSAGE_BYTES {
+            for &quality in &FALLBACK_640_QUALITIES {
+                attempts += 1;
+                chosen_quality = quality;
+                self.jpeg.set_quality(quality)?;
+                len = self.jpeg.compress_to_slice(
+                    Image {
+                        pixels: &self.pixels,
+                        width: W,
+                        height: H,
+                        pitch: W * 4,
+                        format: turbojpeg::PixelFormat::BGRX,
+                    },
+                    &mut self.output,
+                )?;
+                if len + wire::HEADER <= wire::MAX_MESSAGE_BYTES {
+                    break;
+                }
+            }
+        }
         if chosen_idx > self.quality_idx {
             self.quality_idx = chosen_idx;
         } else if self.quality_idx > 0 && len <= QUALITY_UP_BYTES {
@@ -204,7 +236,7 @@ impl Encoder {
             begin,
             scaled,
             diff_ns,
-            quality: QUALITIES[chosen_idx],
+            quality: chosen_quality,
             attempts,
             packet,
             gate: gate_report,
@@ -257,6 +289,44 @@ mod tests {
                     .all(|p| p[2 - channel] > 245 && p[channel] < 10)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn high_entropy_noise_frame_never_exceeds_wire_limit() -> Result<()> {
+        let mut encoder = Encoder::new(false, true)?;
+        let (w, h) = (ENCODE_W, ENCODE_H);
+        let mut data = vec![0u8; w * h * 4];
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        for px in data.chunks_exact_mut(4) {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            px[0] = (s >> 16) as u8;
+            px[1] = (s >> 24) as u8;
+            px[2] = (s >> 32) as u8;
+            px[3] = 255;
+        }
+        let frame = VideoFrame {
+            width: w as u32,
+            height: h as u32,
+            stride: (w * 4) as u32,
+            sequence: 1,
+            stream_time_ns: 0,
+            pixel_format: PixelFormat::Bgra8888,
+            color_space: None,
+            damage: None,
+            data: FrameData::Host(data),
+        };
+        let EncodeOutcome::Encoded { packet, .. } = encoder.encode(1, 0, frame, None)? else {
+            panic!("expected encoded frame");
+        };
+        assert!(
+            packet.len() <= wire::MAX_MESSAGE_BYTES,
+            "packet len {} exceeded wire cap {}",
+            packet.len(),
+            wire::MAX_MESSAGE_BYTES
+        );
         Ok(())
     }
 }

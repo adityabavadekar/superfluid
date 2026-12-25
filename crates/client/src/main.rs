@@ -17,11 +17,11 @@ use bytes::Buf;
 use clap::Parser;
 use encode::{EncodeOutcome, Encoder};
 use pal::{
-    FrameEvent, FrameSource, InputActuator, capture_pinray::PinraySource,
-    input_dry_run::DryRunActuator,
+    ClientShell, FrameEvent, FrameSource, InputActuator, capture_pinray::PinraySource,
+    dispatch_shell_request, input_dry_run::DryRunActuator,
 };
 use ring::FrameRing;
-use safety::{FirewallDecision, PolicyFirewall, TieredFirewall};
+use safety::{ActionContext, FirewallDecision, PolicyFirewall, TieredFirewall};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -31,7 +31,7 @@ use std::{
 use superfluid_protocol::{
     dsl::Action,
     now_ns,
-    signal::{ClientMessage, OfferRequest, ServerMessage},
+    signal::{ActionOutcome, ClientMessage, OfferRequest, ServerMessage, ShellResponse},
     transport::{HttpSignalClient, SignalClient, new_peer, parse_candidates},
     unix_ms, wire,
 };
@@ -69,6 +69,10 @@ struct Args {
     /// Enable real OS input injection (Linux `/dev/uinput`). Defaults to dry-run.
     #[arg(long)]
     arm_input: bool,
+    /// Enable real OS shell actions (`xdg-open`, app launches, window focus, desktop switch)
+    /// on this client machine. Defaults to safe dry-run.
+    #[arg(long)]
+    arm_shell: bool,
     /// Disable client-side 48x48 NCC moving-target tracking (for ablation).
     #[arg(long)]
     no_track: bool,
@@ -91,6 +95,31 @@ fn emit(dc: &Arc<RTCDataChannel>, jsonl: bool, offset_ns: i64, mut payload: Valu
     }
     let msg = ClientMessage::Event { payload };
     if let Ok(text) = serde_json::to_string(&msg) {
+        let dc = dc.clone();
+        tokio::spawn(async move {
+            let _ = dc.send_text(text).await;
+        });
+    }
+}
+
+fn send_action_ack(
+    dc: &Arc<RTCDataChannel>,
+    action_id: u64,
+    epoch: u64,
+    frame: u64,
+    dsl: String,
+    outcome: ActionOutcome,
+) {
+    if action_id == 0 {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string(&ClientMessage::ActionAck {
+        action_id,
+        epoch,
+        frame,
+        dsl,
+        outcome,
+    }) {
         let dc = dc.clone();
         tokio::spawn(async move {
             let _ = dc.send_text(text).await;
@@ -170,10 +199,11 @@ async fn main() -> Result<()> {
     let setup_start = now_ns();
     let signal = HttpSignalClient::from_url(&args.server)?;
     let dedup = !args.no_dedup;
+    let kill_switch = Arc::new(safety::KillSwitch::new());
     let actuator: Arc<dyn InputActuator> = if args.arm_input {
         #[cfg(target_os = "linux")]
         {
-            Arc::new(pal::input_linux::UinputActuator::open()?)
+            Arc::new(pal::input_linux::UinputActuator::open(kill_switch.clone())?)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -188,22 +218,43 @@ async fn main() -> Result<()> {
         Arc::new(NccPatchTracker)
     };
     let frame_ring = Arc::new(Mutex::new(FrameRing::new(ring::DEFAULT_CAPACITY)));
-    let kill_switch = Arc::new(safety::KillSwitch::new());
     let mut firewall: Box<dyn PolicyFirewall> = Box::new(TieredFirewall::new(args.allow_tier2));
+    let client_shell: Arc<dyn ClientShell> = {
+        #[cfg(target_os = "linux")]
+        {
+            Arc::new(pal::shell_linux::LinuxSystemShell::new(args.arm_shell))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Arc::new(pal::NoopClientShell)
+        }
+    };
 
     eprintln!(
-        "superfluid-client v{} • server={} • dedup={} • tracker={} • actuator={}",
+        "superfluid-client v{} • server={} • dedup={} • tracker={} • actuator={} • shell={}",
         superfluid_protocol::VERSION,
         args.server,
         dedup,
         tracker.name(),
-        actuator.name()
+        actuator.name(),
+        client_shell.name()
     );
+    eprintln!("OS profile  {}", client_shell.os_profile_summary());
 
     let (pc, dc, session_id, offset_ns) = connect_via_signaling(&signal, !args.allow_lan).await?;
     eprintln!("Connected • session={session_id}");
     if let Ok(text) = serde_json::to_string(&ClientMessage::ClockSync {
         server_minus_client_ns: offset_ns,
+    }) {
+        let _ = dc.send_text(text).await;
+    }
+    if let Ok(text) = serde_json::to_string(&ClientMessage::ClientHello {
+        os_name: client_shell.os_name().to_string(),
+        shell_name: client_shell.name().to_string(),
+        armed_shell: client_shell.is_armed(),
+        os_profile_summary: client_shell.os_profile_summary(),
+        os_guidance: client_shell.os_guidance(),
+        launcher_shortcut: client_shell.launcher_shortcut(),
     }) {
         let _ = dc.send_text(text).await;
     }
@@ -214,12 +265,104 @@ async fn main() -> Result<()> {
     let (out, actions) =
         async_channel::bounded::<(u64, u64, u64, superfluid_protocol::signal::ActionEnvelope)>(64);
     let actions_flush = actions.clone();
+    let actions_takeover_flush = actions.clone();
     let window = Arc::new(Semaphore::new(2));
     let ack_window = window.clone();
     let dc_msg = dc.clone();
     let jsonl = args.jsonl;
     let latest_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let epoch_rx = latest_epoch.clone();
+    let kill_rx = kill_switch.clone();
+    let shell_rx = client_shell.clone();
+    let focused_window_cache: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let focused_rx = focused_window_cache.clone();
+
+    #[cfg(target_os = "linux")]
+    if let Some((mut takeover_rx, dev_count)) = pal::takeover_linux::start(kill_switch.clone()) {
+        eprintln!(
+            "Takeover    watching {dev_count} physical mouse/touchpad/keyboard devices (move mouse to yield, 2x Esc to stop)"
+        );
+        let dc_to = dc.clone();
+        let to_jsonl = args.jsonl;
+        let to_epoch = latest_epoch.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = takeover_rx.recv().await {
+                let ep = to_epoch.load(std::sync::atomic::Ordering::Acquire);
+                match ev {
+                    pal::takeover_linux::TakeoverEvent::UserPointerMove { device_count } => {
+                        let mut flushed = 0usize;
+                        while let Ok((old_ep, old_frame, _, old_env)) =
+                            actions_takeover_flush.try_recv()
+                        {
+                            flushed += 1;
+                            send_action_ack(
+                                &dc_to,
+                                old_env.action_id,
+                                old_ep,
+                                old_frame,
+                                old_env.dsl,
+                                ActionOutcome::Dropped {
+                                    reason: "user_takeover".into(),
+                                },
+                            );
+                            emit(
+                                &dc_to,
+                                to_jsonl,
+                                offset_ns,
+                                json!({"event":"DROP","frame":old_frame,"reason":"user_takeover","epoch":ep}),
+                            );
+                        }
+                        emit(
+                            &dc_to,
+                            to_jsonl,
+                            offset_ns,
+                            json!({
+                                "event": "USER_TAKEOVER",
+                                "frame": Value::Null,
+                                "epoch": ep,
+                                "reason": "physical_mouse",
+                                "flushed": flushed,
+                                "devices": device_count
+                            }),
+                        );
+                    }
+                    pal::takeover_linux::TakeoverEvent::HardStopDoubleEscape => {
+                        while let Ok((old_ep, old_frame, _, old_env)) =
+                            actions_takeover_flush.try_recv()
+                        {
+                            send_action_ack(
+                                &dc_to,
+                                old_env.action_id,
+                                old_ep,
+                                old_frame,
+                                old_env.dsl,
+                                ActionOutcome::Dropped {
+                                    reason: "killswitch_stopped".into(),
+                                },
+                            );
+                            emit(
+                                &dc_to,
+                                to_jsonl,
+                                offset_ns,
+                                json!({"event":"DROP","frame":old_frame,"reason":"killswitch_stopped","epoch":ep}),
+                            );
+                        }
+                        emit(
+                            &dc_to,
+                            to_jsonl,
+                            offset_ns,
+                            json!({
+                                "event": "KILLSWITCH_STOP",
+                                "frame": Value::Null,
+                                "epoch": ep,
+                                "reason": "double_escape"
+                            }),
+                        );
+                    }
+                }
+            }
+        });
+    }
 
     dc.on_message(Box::new(move |mut msg| {
         if msg.is_string {
@@ -228,6 +371,16 @@ async fn main() -> Result<()> {
                 Ok(ServerMessage::Action(env)) => {
                     let cur_epoch = epoch_rx.load(std::sync::atomic::Ordering::Acquire);
                     if env.epoch < cur_epoch {
+                        send_action_ack(
+                            &dc_msg,
+                            env.action_id,
+                            env.epoch,
+                            env.frame,
+                            env.dsl.clone(),
+                            ActionOutcome::Dropped {
+                                reason: "stale_epoch".into(),
+                            },
+                        );
                         emit(
                             &dc_msg,
                             jsonl,
@@ -237,9 +390,23 @@ async fn main() -> Result<()> {
                     } else {
                         if env.epoch > cur_epoch {
                             epoch_rx.store(env.epoch, std::sync::atomic::Ordering::Release);
+                            kill_rx.advance_epoch(env.epoch);
+                            kill_rx.clear_takeover_if_idle(received, 400_000_000);
                             // Flush queued actions from superseded epochs immediately.
-                            while let Ok((old_ep, old_frame, _, _)) = actions_flush.try_recv() {
+                            while let Ok((old_ep, old_frame, _, old_env)) =
+                                actions_flush.try_recv()
+                            {
                                 if old_ep < env.epoch {
+                                    send_action_ack(
+                                        &dc_msg,
+                                        old_env.action_id,
+                                        old_ep,
+                                        old_frame,
+                                        old_env.dsl,
+                                        ActionOutcome::Dropped {
+                                            reason: "stale_epoch".into(),
+                                        },
+                                    );
                                     emit(
                                         &dc_msg,
                                         jsonl,
@@ -266,8 +433,19 @@ async fn main() -> Result<()> {
                                 "age_ns": received.saturating_sub(env.capture_ns)
                             }),
                         );
-                        let (ev_epoch, ev_frame) = (env.epoch, env.frame);
+                        let (ev_epoch, ev_frame, ev_id, ev_dsl) =
+                            (env.epoch, env.frame, env.action_id, env.dsl.clone());
                         if out.try_send((ev_epoch, ev_frame, received, env)).is_err() {
+                            send_action_ack(
+                                &dc_msg,
+                                ev_id,
+                                ev_epoch,
+                                ev_frame,
+                                ev_dsl,
+                                ActionOutcome::Dropped {
+                                    reason: "executor_queue_full".into(),
+                                },
+                            );
                             emit(
                                 &dc_msg,
                                 jsonl,
@@ -279,8 +457,19 @@ async fn main() -> Result<()> {
                 }
                 Ok(ServerMessage::Cancel { epoch, reason }) => {
                     let cur = epoch_rx.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+                    kill_rx.cancel_through(epoch);
                     if epoch >= cur {
-                        while let Ok((_, old_frame, _, _)) = actions_flush.try_recv() {
+                        while let Ok((old_ep, old_frame, _, old_env)) = actions_flush.try_recv() {
+                            send_action_ack(
+                                &dc_msg,
+                                old_env.action_id,
+                                old_ep,
+                                old_frame,
+                                old_env.dsl,
+                                ActionOutcome::Dropped {
+                                    reason: "cancelled".into(),
+                                },
+                            );
                             emit(
                                 &dc_msg,
                                 jsonl,
@@ -295,6 +484,49 @@ async fn main() -> Result<()> {
                             json!({"event":"CANCEL","frame":Value::Null,"stage":"client_queue","epoch":epoch,"reason":reason}),
                         );
                     }
+                }
+                Ok(ServerMessage::ShellCall { id, req }) => {
+                    let sh = shell_rx.clone();
+                    let dc_reply = dc_msg.clone();
+                    let foc_cache = focused_rx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            dispatch_shell_request(sh.as_ref(), req)
+                        })
+                        .await
+                        .unwrap_or_else(|e| ShellResponse::Error {
+                            message: format!("client shell task failed: {e}"),
+                        });
+                        // Keep focused-window cache fresh for the local safety firewall
+                        // at zero extra OS-query cost on the action hot path.
+                        match &res {
+                            ShellResponse::Windows { windows } => {
+                                *foc_cache.lock().unwrap() = windows
+                                    .iter()
+                                    .find(|w| w.focused)
+                                    .map(|w| (w.app_id.clone(), w.title.clone()));
+                            }
+                            ShellResponse::Text { text } => {
+                                if let Some(line) =
+                                    text.lines().find_map(|l| l.strip_prefix("focused: "))
+                                {
+                                    let mut parts = line.split(" | ");
+                                    let app = parts.next().unwrap_or("").trim();
+                                    let title = parts.next().unwrap_or("").trim();
+                                    if !app.is_empty() && app != "unknown" {
+                                        *foc_cache.lock().unwrap() =
+                                            Some((app.to_string(), title.to_string()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Ok(text) =
+                            serde_json::to_string(&ClientMessage::ShellResult { id, res })
+                        {
+                            let _ = dc_reply.send_text(text).await;
+                        }
+                    });
                 }
                 Err(_) => emit(
                     &dc_msg,
@@ -331,7 +563,7 @@ async fn main() -> Result<()> {
     );
 
     let source: Box<dyn FrameSource> = Box::new(PinraySource {
-        choose_screen: args.choose_screen,
+        choose_screen: args.choose_screen || pal::capture_pinray::multiple_outputs().await,
         target_fps: args.fps,
     });
     let (frames, source_events) = source.start();
@@ -375,13 +607,20 @@ async fn main() -> Result<()> {
     });
     let dc_obs = dc.clone();
     let win_obs = window.clone();
+    let shell_cap = client_shell.clone();
     let observe = async {
         let mut encoder = Encoder::new(dedup, !args.ignore_cursor)?;
         let mut packer = wire::Packer::new();
         let mut last_mask: Vec<[usize; 2]> = Vec::new();
+        let mut last_res: (u32, u32) = (0, 0);
         while let Ok(item) = frames.recv().await {
             {
                 let captured = item?;
+                let res = (captured.video.width, captured.video.height);
+                if res != last_res && res.0 > 0 && res.1 > 0 {
+                    last_res = res;
+                    shell_cap.set_screen_size(res.0, res.1);
+                }
                 let i = captured.id;
                 let start = captured.received_ns;
                 emit(
@@ -491,8 +730,10 @@ async fn main() -> Result<()> {
                 };
                 let wire_bytes = packet.len();
                 wire::stamp_header(&mut packet, i, start, now_ns());
-                slot.forget();
                 dc_obs.send(&packet.into()).await?;
+                slot.forget();
+                encoder.commit_sent();
+                frame_ring.lock().unwrap().mark_sent(i);
                 emit(
                     &dc_obs,
                     args.jsonl,
@@ -510,10 +751,24 @@ async fn main() -> Result<()> {
     let ring_exec = frame_ring.clone();
     let tracker_exec = tracker.clone();
     let kill_exec = kill_switch.clone();
+    let focused_exec = focused_window_cache.clone();
     let mut samples = VecDeque::new();
+    let mut executions = VecDeque::new();
+    let mut batch_mutated_key: Option<(u64, u64)> = None;
+    let mut batch_aborted_key: Option<(u64, u64)> = None;
     let execute = async {
         while let Ok((epoch, i, received, env)) = actions.recv().await {
             if kill_exec.is_stopped() {
+                send_action_ack(
+                    &dc_exec,
+                    env.action_id,
+                    epoch,
+                    i,
+                    env.dsl.clone(),
+                    ActionOutcome::Dropped {
+                        reason: "killswitch_stopped".into(),
+                    },
+                );
                 emit(
                     &dc_exec,
                     args.jsonl,
@@ -522,7 +777,17 @@ async fn main() -> Result<()> {
                 );
                 continue;
             }
-            if kill_exec.is_paused() {
+            if kill_exec.is_user_taking_over(now_ns()) {
+                send_action_ack(
+                    &dc_exec,
+                    env.action_id,
+                    epoch,
+                    i,
+                    env.dsl.clone(),
+                    ActionOutcome::Dropped {
+                        reason: "user_takeover_paused".into(),
+                    },
+                );
                 emit(
                     &dc_exec,
                     args.jsonl,
@@ -532,6 +797,16 @@ async fn main() -> Result<()> {
                 continue;
             }
             if epoch < epoch_exec.load(std::sync::atomic::Ordering::Acquire) {
+                send_action_ack(
+                    &dc_exec,
+                    env.action_id,
+                    epoch,
+                    i,
+                    env.dsl.clone(),
+                    ActionOutcome::Dropped {
+                        reason: "stale_epoch".into(),
+                    },
+                );
                 emit(
                     &dc_exec,
                     args.jsonl,
@@ -540,17 +815,57 @@ async fn main() -> Result<()> {
                 );
                 continue;
             }
+            // Abort dependent actions in the same `(epoch, frame)` batch if an earlier
+            // click was dropped by `track_abort` so typing/Enter never lands unfocused.
+            if batch_aborted_key == Some((epoch, i)) {
+                send_action_ack(
+                    &dc_exec,
+                    env.action_id,
+                    epoch,
+                    i,
+                    env.dsl.clone(),
+                    ActionOutcome::Dropped {
+                        reason: "prior_click_aborted".into(),
+                    },
+                );
+                emit(
+                    &dc_exec,
+                    args.jsonl,
+                    offset_ns,
+                    json!({
+                        "event": "DROP",
+                        "frame": i,
+                        "epoch": epoch,
+                        "reason": "prior_click_aborted"
+                    }),
+                );
+                continue;
+            }
+            if batch_aborted_key.is_some() {
+                batch_aborted_key = None;
+            }
             // Client-side JIT moving-target tracking + velocity lead compensation.
+            // Pure `Move` (hover/scroll positioning) is non-destructive and skips
+            // NCC abort checks so scrolling/animating panes never drop pointer hovers.
+            // Likewise, subsequent clicks inside the SAME `(epoch, frame)` batch after
+            // an earlier op in that batch already mutated the UI (e.g., `T text -> C dropdown`)
+            // skip stale pre-batch NCC comparison against `frame` so our own UI changes
+            // never self-abort deliberate multi-op batches.
+            // Release the `FrameRing` mutex immediately after cloning `Arc` frame handles
+            // so fresh frame insertion is NEVER blocked during NCC computation.
             let track_start = now_ns();
+            let same_batch_mutated = batch_mutated_key == Some((epoch, i));
             let (final_action, correction_px, confidence) = match &env.action {
-                Action::Move { x, y }
-                | Action::Click { x, y }
+                Action::Click { x, y }
                 | Action::DoubleClick { x, y }
-                | Action::RightClick { x, y } => {
-                    let tr = {
+                | Action::RightClick { x, y }
+                    if !same_batch_mutated =>
+                {
+                    let (frames, ring_has_frames) = {
                         let guard = ring_exec.lock().unwrap();
-                        tracker_exec.rebind(&guard, i, *x, *y, 8.0)
+                        guard.snapshot_from(i)
                     };
+                    let tr = tracker_exec.rebind(&frames, ring_has_frames, i, *x, *y, 8.0);
                     match tr {
                         TrackResult::Tracked {
                             x: nx,
@@ -560,7 +875,6 @@ async fn main() -> Result<()> {
                             ..
                         } => {
                             let updated = match &env.action {
-                                Action::Move { .. } => Action::Move { x: nx, y: ny },
                                 Action::Click { .. } => Action::Click { x: nx, y: ny },
                                 Action::DoubleClick { .. } => Action::DoubleClick { x: nx, y: ny },
                                 Action::RightClick { .. } => Action::RightClick { x: nx, y: ny },
@@ -569,6 +883,17 @@ async fn main() -> Result<()> {
                             (updated, correction_px, confidence)
                         }
                         TrackResult::Aborted { confidence } => {
+                            batch_aborted_key = Some((epoch, i));
+                            send_action_ack(
+                                &dc_exec,
+                                env.action_id,
+                                epoch,
+                                i,
+                                env.dsl.clone(),
+                                ActionOutcome::Dropped {
+                                    reason: "track_abort".into(),
+                                },
+                            );
                             emit(
                                 &dc_exec,
                                 args.jsonl,
@@ -590,10 +915,32 @@ async fn main() -> Result<()> {
             };
             let track_ns = now_ns() - track_start;
 
-            // Deterministic 3-tier safety firewall + 500 ms idempotency cache.
-            match firewall.evaluate(epoch, env.intent, env.committed, &final_action, now_ns()) {
+            // Deterministic context-aware 3-tier safety firewall + 500 ms idempotency cache.
+            let focused_pair = focused_exec.lock().unwrap().clone();
+            let fw_ctx = ActionContext {
+                focused_app: focused_pair.as_ref().map(|(a, _)| a.as_str()),
+                focused_title: focused_pair.as_ref().map(|(_, t)| t.as_str()),
+            };
+            match firewall.evaluate(
+                epoch,
+                env.intent,
+                env.committed,
+                &final_action,
+                fw_ctx,
+                now_ns(),
+            ) {
                 FirewallDecision::Allow { .. } => {}
                 FirewallDecision::Duplicate { .. } => {
+                    send_action_ack(
+                        &dc_exec,
+                        env.action_id,
+                        epoch,
+                        i,
+                        final_action.to_dsl(),
+                        ActionOutcome::Dropped {
+                            reason: "action_duplicate".into(),
+                        },
+                    );
                     emit(
                         &dc_exec,
                         args.jsonl,
@@ -603,6 +950,16 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 FirewallDecision::Blocked { reason, .. } => {
+                    send_action_ack(
+                        &dc_exec,
+                        env.action_id,
+                        epoch,
+                        i,
+                        final_action.to_dsl(),
+                        ActionOutcome::Dropped {
+                            reason: reason.into(),
+                        },
+                    );
                     emit(
                         &dc_exec,
                         args.jsonl,
@@ -614,6 +971,7 @@ async fn main() -> Result<()> {
             }
 
             let begin = now_ns();
+            let final_dsl = final_action.to_dsl();
             emit(
                 &dc_exec,
                 args.jsonl,
@@ -626,13 +984,34 @@ async fn main() -> Result<()> {
                     "track_ns":track_ns,
                     "correction_px":correction_px,
                     "confidence":confidence,
-                    "dsl":final_action.to_dsl(),
+                    "dsl":final_dsl,
                     "action":final_action
                 }),
             );
-            let execution_ns = match act_exec.execute(&final_action, env.duration_ms).await {
+            kill_exec.begin_action(epoch);
+            let exec_res = act_exec.execute(&final_action, env.duration_ms).await;
+            kill_exec.end_action();
+            let execution_ns = match exec_res {
                 Ok(ns) => ns,
                 Err(err) => {
+                    let err_msg = err.to_string();
+                    let outcome = if err_msg.contains("cancelled_mid_action") {
+                        ActionOutcome::Dropped {
+                            reason: "cancelled_mid_action".into(),
+                        }
+                    } else {
+                        ActionOutcome::Failed {
+                            detail: err_msg.clone(),
+                        }
+                    };
+                    send_action_ack(
+                        &dc_exec,
+                        env.action_id,
+                        epoch,
+                        i,
+                        final_dsl.clone(),
+                        outcome,
+                    );
                     emit(
                         &dc_exec,
                         args.jsonl,
@@ -642,18 +1021,40 @@ async fn main() -> Result<()> {
                             "component": "client",
                             "frame": i,
                             "epoch": epoch,
-                            "detail": format!("action failed ({}): {err}", final_action.to_dsl())
+                            "detail": format!("action failed ({final_dsl}): {err_msg}")
                         }),
                     );
                     continue;
                 }
             };
+            if matches!(
+                final_action,
+                Action::Click { .. }
+                    | Action::DoubleClick { .. }
+                    | Action::RightClick { .. }
+                    | Action::Type { .. }
+                    | Action::Key { .. }
+                    | Action::Scroll { .. }
+                    | Action::Drag { .. }
+            ) {
+                batch_mutated_key = Some((epoch, i));
+            }
             let end = now_ns();
             let total_ns = end.saturating_sub(env.capture_ns);
             if samples.len() == 10_000 {
                 samples.pop_front();
+                executions.pop_front();
             }
             samples.push_back(total_ns);
+            executions.push_back(execution_ns);
+            send_action_ack(
+                &dc_exec,
+                env.action_id,
+                epoch,
+                i,
+                final_dsl,
+                ActionOutcome::Executed { execution_ns },
+            );
             emit(
                 &dc_exec,
                 args.jsonl,
@@ -673,6 +1074,12 @@ async fn main() -> Result<()> {
         _ = sleep(Duration::from_secs(args.seconds.unwrap_or(315_360_000))) => Ok(()),
     };
 
+    // Dedup can reuse one unchanged frame for minutes. Keep frame age
+    // separate from the actuator duration measured for that same action.
+    let execution = executions.make_contiguous();
+    execution.sort_unstable();
+    let execution_p50 =
+        (!execution.is_empty()).then(|| execution[execution.len().div_ceil(2) - 1] as f64 / 1e6);
     let sorted = samples.make_contiguous();
     sorted.sort_unstable();
     let p = |q: usize| {
@@ -682,15 +1089,16 @@ async fn main() -> Result<()> {
         &dc,
         args.jsonl,
         offset_ns,
-        json!({"event":"STOP","frame":Value::Null,"samples":sorted.len(),"p50_ms":p(50),"p95_ms":p(95),"p99_ms":p(99),"pending_acks":2-window.available_permits()}),
+        json!({"event":"STOP","frame":Value::Null,"samples":sorted.len(),"execution_p50_ms":execution_p50,"p50_ms":p(50),"p95_ms":p(95),"p99_ms":p(99),"pending_acks":2-window.available_permits()}),
     );
     // Give the final STOP metadata event a brief chance to flush over SCTP.
     sleep(Duration::from_millis(50)).await;
     let _ = dc.close().await;
     let _ = pc.close().await;
     eprintln!(
-        "Stopped • {} actions sampled • median {} ms",
+        "Stopped • {} actions sampled • median execution {} ms • median frame age at completion {} ms",
         sorted.len(),
+        execution_p50.map_or_else(|| "—".into(), |v| format!("{v:.1}")),
         p(50).map_or_else(|| "—".into(), |v| format!("{v:.1}"))
     );
     result

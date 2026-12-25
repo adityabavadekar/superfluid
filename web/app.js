@@ -40,6 +40,21 @@ let totalCostUsd = 0;
 let lastIdleMessage = "Waiting for completed actions…";
 let lastSourceText = "Waiting for source…";
 let sysState = defaultSysState();
+let frameLoaded = false;
+let frameLoading = false;
+
+const frameImg = $("frame");
+if (frameImg) {
+  frameImg.onload = () => {
+    frameLoaded = true;
+    frameLoading = false;
+    frameImg.hidden = false;
+  };
+  frameImg.onerror = () => {
+    frameLoaded = false;
+    frameLoading = false;
+  };
+}
 
 function defaultSysState() {
   return {
@@ -138,7 +153,7 @@ function ensureCmd(epoch) {
       prompt: "",
       tier: "",
       frame: null,
-      route: config?.backend ?? "mock",
+      route: config?.backend ?? "connecting",
       status: "running",
       dsl: [],
       raw: "",
@@ -232,7 +247,7 @@ function processAgentEvents(events) {
         sysState.execTone = "ok";
       }
     } else if (e.event === "DECISION_START" && ep != null) {
-      const isLive = config?.backend && config.backend !== "mock";
+      const isLive = config?.backend;
       const hasPrompt = typeof e.prompt === "string" && e.prompt.length > 0;
       if (isLive || hasPrompt) {
         const c = ensureCmd(ep);
@@ -404,7 +419,7 @@ function renderAgentConsole() {
       c.frame != null ? "f#" + c.frame : null,
       dur,
       c.tokens != null ? c.tokens + " tok" : null,
-      c.dsl.length ? "→ " + c.dsl.slice(0, 4).join(", ") : null,
+      c.dsl.length ? "→ " + c.dsl.join(", ") : null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -468,19 +483,18 @@ function renderSystemState() {
   const micTone = isHearing ? "warn" : isListening ? "ok" : "neutral";
 
   const tiles = [
-    ["Voice / Mic", micVal, micTone],
+    ["Voice", micVal, micTone],
     ["Model", sysState.modelLabel, sysState.modelTone, sysState.modelMeta],
-    ["Prefill / Cache", sysState.prefillLabel, sysState.prefillTone],
-    ["Pipeline", sysState.execLabel, sysState.execTone, sysState.overlayActive ? "HUD on" : ""],
+    ["Cache", sysState.prefillLabel, sysState.prefillTone],
+    ["Pipe", sysState.execLabel, sysState.execTone, sysState.overlayActive ? "HUD" : ""],
   ];
 
   grid.innerHTML = tiles
     .map(([k, v, tone, sub]) => {
-      const subHtml = sub && sub !== "—" ? `<span class="sys-sub mono">${escapeHtml(sub)}</span>` : "";
+      const valText = sub && sub !== "—" ? `${v} · ${sub}` : v;
       return `<div class="sys-tile ${tone || "neutral"}">
         <span class="sys-k">${escapeHtml(k)}</span>
-        <strong class="sys-v">${escapeHtml(v)}</strong>
-        ${subHtml}
+        <strong class="sys-v">${escapeHtml(valText)}</strong>
       </div>`;
     })
     .join("");
@@ -636,7 +650,7 @@ function render() {
   lastIdleMessage =
     dedups.length > 0
       ? "Idle · skipped " + dedups.length + " frames"
-      : config?.backend && config.backend !== "mock"
+      : config?.backend
         ? "0-FPS idle gate · send a command"
         : "Waiting for completed actions…";
 
@@ -982,7 +996,7 @@ async function poll() {
     const cfg = await (await fetch("/config")).json();
     if (config?.session !== cfg.session) {
       config = cfg;
-      $("context").textContent = `v${cfg.version} · ${cfg.backend ?? "mock"}`;
+      $("context").textContent = `v${cfg.version} · ${cfg.backend ?? "connecting"}`;
       document.title = `Superfluid v${cfg.version}`;
       cursor = 0;
       journal = [];
@@ -994,6 +1008,9 @@ async function poll() {
       totalCostUsd = 0;
       lastSourceText = "Waiting for source…";
       sysState = defaultSysState();
+      frameLoaded = false;
+      frameLoading = false;
+      if (frameImg) frameImg.hidden = true;
     }
     const batch = await (await fetch("/events/" + cursor)).json();
     const src = batch.events.find((e) => e.event === "SOURCE");
@@ -1004,10 +1021,16 @@ async function poll() {
     processAgentEvents(batch.events);
     journal = journal.concat(batch.events).filter((e) => seconds(e) >= now - 65);
     render();
-    if (batch.events.some((e) => e.event === "SERVER_RECEIVE") && config?.preview_key) {
-      const img = $("frame");
-      img.hidden = false;
-      img.src = "/frame?t=" + cursor + "&k=" + encodeURIComponent(config.preview_key);
+    const hasNewFrame = batch.events.some((e) => e.event === "SERVER_RECEIVE");
+    if (frameImg && config?.preview_key && (hasNewFrame || (!frameLoaded && !frameLoading))) {
+      frameLoading = true;
+      frameImg.src =
+        "/frame?t=" +
+        cursor +
+        "_" +
+        Date.now() +
+        "&k=" +
+        encodeURIComponent(config.preview_key);
     }
   } catch (err) {
     $("status").textContent = "Offline";
