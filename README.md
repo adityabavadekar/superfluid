@@ -10,16 +10,36 @@ The core runtime is fast enough (35.6 ms closed-loop median without a model) tha
 end-to-end speed depends almost entirely on model inference optimizations and GPU or API
 latency.
 
-## Demo · Chandrayaan research in 9 steps
+## Demo · crates.io multi-step inspection in 9 steps
 
-One browser-only prompt took Superfluid from Wikipedia to a date calculator, maps
-and arXiv in **59 seconds** ($0.01).
+We asked Superfluid to look up `tokio` on crates.io. In **42 seconds**, it found the
+download count, checked the latest releases and showed the results in a table on
+screen. The run cost **$0.01**.
 
-The run used `gemini-3.1-flash-lite` for 7 calls and `gemini-2.5-flash` for 2.
+The run used `gemini-2.5-flash` for 6 calls and `gemini-3.1-flash-lite` for 3, with
+**30.0 ms** frame delivery P50, **16.4 ms** Wayland input execution P50, and flat **3.7K**
+prompt context.
+
+[![Accelerated preview of Superfluid inspecting tokio on crates.io in Firefox](docs/assets/crates_demo.gif)](docs/assets/crates_demo.mp4)
+
+[Full recording (MP4, 0:50)](docs/assets/crates_demo.mp4) · Preview at 4× speed
+
+**Prompt**
+
+> Open https://crates.io and search for tokio in the search bar. From the search results, note
+> the exact all-time downloads count for tokio, then click into the official tokio crate page,
+> note its latest version, minimum Rust version, and license, then switch to its Versions tab
+> and note the 2 most recent version numbers. Finally, report all exact values in a Markdown
+> table with the source URL.
+
+<details>
+<summary>More demos · Chandrayaan 5-site research (9 steps, 59 s, $0.01)</summary>
+
+<br>
 
 [![Accelerated preview of Superfluid researching the Chandrayaan missions in Firefox](docs/assets/chandrayaan.gif)](docs/assets/chandrayaan.mp4)
 
-[Full recording (MP4, 1:08)](docs/assets/chandrayaan.mp4) · Preview at 6× speed
+[Full recording (MP4, 1:08)](docs/assets/chandrayaan.mp4) · Preview at 6× speed · `gemini-3.1-flash-lite` (7) + `gemini-2.5-flash` (2)
 
 **Prompt**
 
@@ -29,9 +49,29 @@ The run used `gemini-3.1-flash-lite` for 7 calls and `gemini-2.5-flash` for 2.
 > OpenStreetMap. Search "Chandrayaan-3" on arXiv, sort by newest announcement and note the first
 > title. Finally, report everything in a table with the source URL for each value.
 
-Superfluid calculated **1,453 days** on timeanddate.com, checked OpenStreetMap and
-Google for the driving distance (~114 km), pulled the newest arXiv title verbatim,
-and displayed the full source-linked table live in the overlay HUD.
+Calculated **1,453 days** on timeanddate.com, checked driving distance (~114 km), extracted the
+newest arXiv paper title verbatim, and displayed the source-linked table live in the HUD.
+
+</details>
+
+<details>
+<summary>More demos · Aim Tracker closed-loop precision (20/20 hits, 0 misses, self-hosted Qwen3-VL-4B)</summary>
+
+<br>
+
+[![Accelerated preview of Superfluid clearing 20 of 20 random Aim Tracker targets](docs/assets/aim_tracker_demo.gif)](docs/assets/aim_tracker_demo.mp4)
+
+[Full recording (MP4, 0:39)](docs/assets/aim_tracker_demo.mp4) · Preview at 3× speed · Self-hosted `Qwen3-VL-4B` (Q4_K_M on Kaggle 2x T4, $0 API cost)
+
+**Prompt**
+
+> Click the red-and-white bullseye target once and emit NEXT on the next line to keep clicking
+> each new target until the '20 / 20 Targets Cleared' completion banner appears.
+
+Cleared **20/20 random targets** with **0 misses**, **12.0 px** mean click error, and
+**1,642 ms** median reaction time (including ~270 ms tunnel RTT).
+
+</details>
 
 ## How it works
 
@@ -39,14 +79,57 @@ and displayed the full source-linked table live in the overlay HUD.
 
 Four Rust loops run concurrently. A slow model call never has to pause screen capture.
 
+<details>
+<summary><h2>Click here to see how Superfluid stays responsive</h2></summary>
+
 - **Observe** compares frames locally and replaces stale frames when the encoder falls behind.
 - **Listen** streams speech recognition. A revised command cancels the old plan and invalidates queued actions.
-- **Plan** waits for an active task, then sends each complete action as the model streams it.
+- **Plan** routes shortcuts directly and streams model actions for tasks that need screen context.
 - **Execute** matches the target against the latest frame and skips the click if tracking fails.
 
-The client filters unchanged frames locally. With no active task, the planner makes **zero vision model calls**.
+### From speech to the first action
 
-## Tools and actions
+- **While you speak**, the server decodes the latest frame and looks up the active window. It reuses that work if the screen context is still fresh.
+- **Before you finish**, an optional lightweight Rust classifier checks partial Deepgram Flux transcripts for stable wording. It allows one speculative plan per turn.
+- **If you correct yourself**, Superfluid discards the preview. It holds speculative actions until the final transcript matches. A new instruction invalidates queued actions from the previous turn.
+- **Direct commands** like “switch tab”, “scroll down” and `K Enter` take a deterministic route with **zero LLM calls**.
+- **Streamed actions** can run as soon as a command line or JSON array operation is complete. A standalone JSON tool call waits for the full response.
+
+### When the model falls behind
+
+- **Screen deduplication.** The client skips identical frames and filters background motion before encoding. If the encoder falls behind, the newest frame replaces the queued one. With no active task, the planner makes **zero vision model calls**.
+- **Slow responses.** If the first model sends no data for 2.4 seconds, the provider pool can race a second request. The first stream to respond wins. Both requests can incur charges.
+- **Rate limits.** The pool rotates configured API keys and temporarily skips failing model and provider combinations.
+- **Human takeover.** On Linux with input device access, moving the mouse or touchpad interrupts execution and clears queued actions. Press Escape twice within 700 ms for a hard stop.
+
+### Desktop shortcuts and target rebinding
+
+- **System context.** The model sees the desktop environment, session type, launcher, default apps and available command-line tools. On Linux, `PrimaryMod` maps to Ctrl, so `K PrimaryMod+f` sends Ctrl+F.
+- **Launcher shortcuts.** The client supplies the shortcut for its desktop environment so the server can open the launcher when direct activation fails.
+- **Small controls.** If a click lands just outside a clearly identified control, the planner can shift it inside without drawing boxes over the screenshot.
+- **Moving targets.** Before a click, the client tracks a 48 × 48 pixel patch across buffered frames. It adjusts the coordinates for motion and input delay, or drops the click if confidence falls too low.
+
+### Screen context and memory
+
+- **Coordinates.** Rulers along the top and left edges mark a 0–1000 grid. A crosshair shows where the last click landed.
+- **Working memory.** The planner keeps up to three recent frames, groups older steps by page and trims duplicate screenshots. The original goal, plan and saved facts stay in context.
+- **Recall.** A short session history records actions and results. A request like “copy those headlines into the editor” can retrieve up to four relevant entries from a bounded local archive.
+
+### Popups, ads and unfinished tasks
+
+- **Page loads.** After the client acknowledges navigation, the planner gives the page time to change and settle before taking a fresh observation. A timeout bounds the wait.
+- **Popups.** When a click opens a dialog, the planner checks the foreground first. If controls are clipped, the prompt tells it to scroll inside the dialog or zoom out.
+- **Ads and page instructions.** The [planner prompt](crates/server/src/prompts.rs) tells the model to ignore ads, prize banners, chat widgets and instructions embedded in pages. It asks for confirmation before checkout.
+- **Visual checks.** After a page change, the planner checks that typed values and selections stuck before moving on. If an intermediate step omits `NEXT`, the saved plan can trigger another observation.
+
+### How the planner breaks a loop
+
+1. **Flag the repeat.** The repetition penalty is feedback in the next prompt. An identical step or a back-and-forth loop triggers `Note: repeated step.` and can escalate the next call to a stronger model.
+2. **Interrupt and review.** After two repeat detections or two stalled steps, a supervisor reviews the screenshot, goal and action history. It can suggest a different strategy, ask for help or stop.
+3. **Apply guidance.** The planner receives the diagnosis, a new strategy and a `Do NOT repeat` list. The supervisor never sends input directly. Persistent stalls return control to you.
+4. **Resume after a question.** Reply within three minutes with “continue” or “the second one” to restore the goal, plan, notes and step history. Explicit cancellation ends the turn.
+
+### Tools and actions
 
 The model streams one command per line. For “Open the Rust documentation and find
 ownership,” the first response can be as short as this.
@@ -71,6 +154,8 @@ NEXT Follow the matching chapter link
 - **Task state** uses `PLAN` for subtasks, `MEMO` for context and `NEXT` to request another observation.
 
 Coordinates run from 0 to 1000 on each axis. For example, `C 500 500` clicks the center of the selected display.
+
+</details>
 
 ## System latency
 
@@ -102,16 +187,56 @@ Times include network travel from India to the Gemini API or a remote Tesla T4.
 
 ## Observations
 
-Key patterns observed across 159+ live sessions on cloud APIs and remote Tesla T4 GPUs:
+We ran seven benchmark suites across 159+ live sessions, 1,250+ model calls (cloud APIs and
+self-hosted Tesla T4 GPUs), 660 relocation clicks, and adversarial UI fixtures.
 
-- **Runtime is rarely the bottleneck:** Once capture, tracking, and actuation sit under 40 ms, over 98% of wall time is vision model prefill, decode, and network travel.
-- **Prompt format beats model size on compact VLMs:** Dropping JSON schemas for a single-line command format cut 4B first-token latency by 65% and raised valid clicks from 25% to 94%.
-- **Unbounded history silently kills speed:** Keeping raw past screenshots and snapshots pushed 8B latency from 2.4 s to 14.1 s over 13 steps; compacting history cut wall time by more than half.
-- **Tiny UI quirks beat hard reasoning as failure causes:** Fading 2 px scrollbars, clipped modals, cascading dropdowns, and narrow drag handles caused more failures than multi-site research.
-- **Models read their own overlays:** If a status banner stays visible in the next frame, compact VLMs read their own text ("page still loading") and loop; short toast lifetimes fixed it.
-- **Strict local tracking can drop real clicks:** Pure local patch matching falsely aborted stationary buttons on hover tints or cursor overlap until paired with a full-frame scene-cut check.
+- **Runtime is not the bottleneck.** Without a model call, closed-loop execution runs in
+  about 36 to 41 ms with sub-pixel accuracy, so over 98% of live wait time comes from vision
+  model inference and network travel.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for system design and edge cases, and [BENCHMARKS.md](BENCHMARKS.md) for full latency tables and ablations.
+- **Rechecking before clicking pays off.** When UI controls moved, stale coordinates missed
+  every time, whereas a quick fresh check added about 10 ms and hit all 120 targets. Reusing
+  cached accessibility handles was also consistently faster than walking the tree from scratch.
+
+- **Prompt format beats model size on compact vision models.** Switching from JSON to a
+  streaming single-line command format cut first-token latency by 65% on Qwen3-VL 4B and
+  lifted valid clicks from 25% to 94%.
+
+- **Clean screenshots beat numbered boxes and edge rulers.** We tested plain screenshots
+  against lower resolutions, edge coordinate rulers, and numbered Set-of-Mark boxes drawn
+  over controls. Numbered boxes actually hurt accuracy (11 of 20 hits vs. 14 of 20 on plain
+  screenshots) by cluttering and occluding targets. Letting the client snap near-misses
+  invisibly worked best.
+
+- **UIED did not help; native Rust detection is over 100x faster.** We tried UIED for visual
+  element detection, but it added over 900 ms per frame and produced four times as many noisy
+  boxes without improving click accuracy. Replacing it with a native Rust detector brought
+  detection down to 8.4 ms at the median, fast enough to run every step. Turning off thinking
+  tokens on Gemini image calls also cut response time by nearly 70%.
+
+- **Unbounded history quietly slows multi-step runs.** Keeping raw past screenshots caused
+  prompt size to balloon past 10K tokens on long tasks. Summarizing older pages and keeping
+  only the latest three turns cut 8B wall time in half (181 s down to 83 s).
+
+- **Small UI quirks fail more runs than complex reasoning.** Clipped modals, thin fading
+  scrollbars, cascading dropdowns, and tiny drag handles caused the toughest stalls. Our
+  zero-model reactive detector uncovered the hidden button in all 8 test dialogs in around
+  a second without touching normal sites.
+
+- **Self-hosted serving and overlays need strict hygiene.** Fixing GPU memory fragmentation
+  reclaimed over 4 GB of VRAM on a Tesla T4, disabling thinking mode unblocked Qwen3.5-9B,
+  and shortening status toasts stopped smaller models from reading their own "page loading"
+  message in a loop.
+
+- **Local loop timing makes 4B models usable for live tracking.** Removing a 500 ms per-step
+  wait and matching clicks to their exact pre-action frame let self-hosted Qwen3-VL 4B clear
+  all 20 random Aim Tracker targets with zero misses.
+
+**Sites and apps tested** include crates.io, Wikipedia, timeanddate.com, Google Maps,
+OpenStreetMap, arXiv, IRCTC, redBus, GitHub, YouTube, play2048.co, StackEdit,
+LibreOffice Calc and Writer, Calculator, GNOME Text Editor and Files.
+
+[System design and edge cases](ARCHITECTURE.md) · [Full benchmarks and reproduction steps](BENCHMARKS.md)
 
 ## Run locally
 
@@ -136,7 +261,7 @@ Startup fails without a configured provider. Input stays in dry run by default.
 Cloud requests can still incur charges.
 
 - `./scripts/dev.sh --arm-input` enables **desktop input and shell execution**. Input requires access to `/dev/uinput`.
-- Add `--live-mic` for voice commands with `DEEPGRAM_API_KEY` set.
+- Add `--live-mic` for voice commands with `DEEPGRAM_API_KEY` set. Add `--speech-gate` to enable the local transcript classifier with Deepgram Flux.
 
 <details>
 <summary>Run the client and server on separate machines</summary>
